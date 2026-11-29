@@ -2,18 +2,18 @@
 set -eu
 
 PORT=4096
-PASSWORD="${OPENCODE_PASSWORD:-${OPENCODE_SERVER_PASSWORD:-}}"
+SECRET_NAME="${OPENCODE_SECRET_NAME:-OPENCODE_PASSWORD}"
+PASSWORD="${!SECRET_NAME:-}"
 
 export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 export XDG_DATA_HOME=/workspaces/.opencode-persistent
 
 if [ -z "$PASSWORD" ]; then
-  echo "ERROR: set OPENCODE_PASSWORD (or OPENCODE_SERVER_PASSWORD) as a Codespaces secret"
+  echo "ERROR: secret $SECRET_NAME is empty"
   exit 1
 fi
 
 export OPENCODE_PASSWORD="$PASSWORD"
-export OPENCODE_SERVER_PASSWORD="$PASSWORD"
 
 # A tmux session survives stop/start inside the same container and keeps the
 # password it was started with, so always replace it.
