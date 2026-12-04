@@ -7,7 +7,7 @@
       "onAutoForward": "notify"
     }
   },
-  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y tmux curl && curl -fsSL https://opencode.ai/v2/install | bash",
+  "postCreateCommand": "sudo apt-get update && sudo apt-get install -y tmux curl && curl -fsSL https://opencode.ai/v2/install | bash && mkdir -p /workspaces/.opencode-persistent && touch /workspaces/.opencode-persistent/keepalive.enabled && curl -fsSL https://raw.githubusercontent.com/opengitcode-app/opencode-github-codespace-keepalive/main/install.sh | bash",
   "postStartCommand": "bash .devcontainer/start-opencode.sh",
   "containerEnv": {
     "OPENCODE_SECRET_NAME": "OPENCODE_PASSWORD"
