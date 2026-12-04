@@ -55,9 +55,20 @@ for i in $(seq 1 30); do
   sleep 1
 done
 
+# Port visibility resets to private on every restart, and the tunnels API can
+# reject the update while the codespace is still Starting. Retry in the
+# background: postStartCommand must return before the codespace is Available.
 if [ -n "${CODESPACE_NAME:-}" ]; then
-  timeout 20s gh codespace ports visibility "$PORT:public" -c "$CODESPACE_NAME" >/dev/null 2>&1 \
-    || echo "WARN: could not set port $PORT public; set it from the dashboard"
+  nohup bash -c "
+    for i in \$(seq 1 60); do
+      if gh codespace ports visibility '${PORT}:public' -c '${CODESPACE_NAME}' >/dev/null 2>&1; then
+        echo \"published port ${PORT} public on attempt \$i\"
+        exit 0
+      fi
+      sleep 5
+    done
+    echo 'could not publish port ${PORT} public'
+  " >/tmp/opencode-port.log 2>&1 &
 fi
 
 echo "OpenCode ready on port $PORT"
