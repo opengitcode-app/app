@@ -82,6 +82,10 @@ the other.
 Compute and storage come from your GitHub account. OpenGitCode never asks for a
 credit card and never resells compute.
 
+Workspaces also stop after ~30 minutes of editor inactivity. The **Keep alive**
+toggle on a started workspace resets that idle timer while you prompt. It is
+off by default and controlled per workspace from the dashboard.
+
 ### OpenCode
 
 | Resource | Free allowance | At the limit |
