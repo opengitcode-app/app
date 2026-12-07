@@ -8,10 +8,10 @@ PASSWORD="${!SECRET_NAME:-}"
 export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 export XDG_DATA_HOME=/workspaces/.opencode-persistent
 
-# The dashboard drives the keepalive plugin over RPC on the public port.
+# The dashboard drives plugins over RPC on the public port.
 # The port is public; the OpenCode password remains the auth gate.
 # CORS is set with the CLI flag because `server.cors` in config is not applied
-# by OpenCode 2.2.7 (verified against a live server).
+# (observed on 2.2.7); the flag is verified working through 2.4.5.
 CORS_ORIGIN="https://opengitcode-app.github.io"
 
 if [ -z "$PASSWORD" ]; then
@@ -24,16 +24,19 @@ export OPENCODE_PASSWORD="$PASSWORD"
 # ---------------------------------------------------------------------------
 # WhatsApp channel (slice 6)
 #
-# Three independent pieces, all repaired here at every boot:
+# Four independent pieces, all repaired here at every boot:
 #   1. config  — { relayUrl, token } fetched from wa-config with this
 #                workspace's own password (binding enforced server-side).
 #   2. client  — the Agent-Platform plugin, pinned to a commit and installed
 #                into a persistent directory (a local plugin package, the shape
 #                proven live; no registry, no git clone at boot).
-#   3. watcher — re-fetches every WA_WATCH_INTERVAL and restarts the server only
-#                when the relay/token actually changed. This is what makes
+#   3. watcher — re-fetches every WA_WATCH_INTERVAL and restarts the server when
+#                the relay/token changed or the server died. This is what makes
 #                bind / rebind / revoke apply without a manual restart, and what
 #                disables the client when this workspace stops being bound.
+#   4. warm-up — OpenCode initializes plugins lazily (first plugin RPC or tool
+#                run); a workspace used only through WhatsApp never triggers
+#                either, so start_serve fires the dashboard's keepalive RPC.
 #
 # Nothing here may block boot: a failed fetch or download is logged and the
 # workspace still starts.
@@ -70,6 +73,18 @@ wa_fetch() {
   esac
 }
 
+# Writes a file only when its content changed; the watcher's re-fetch runs
+# every 15-60 s and rewriting identical bytes would churn mtime for nothing.
+write_if_changed() { # $1 = path, stdin = content
+  local path="$1" tmp="$1.new.$$"
+  cat >"$tmp"
+  if [ -f "$path" ] && cmp -s "$tmp" "$path"; then
+    rm -f "$tmp"
+  else
+    mv "$tmp" "$path"
+  fi
+}
+
 # Applies config.json to the files OpenCode and the plugin actually read.
 wa_apply() {
   local relay="" token=""
@@ -79,14 +94,14 @@ wa_apply() {
   fi
 
   if [ -n "$token" ]; then
-    printf '%s' "$token" >"$WA_KEY"
+    printf '%s' "$token" | write_if_changed "$WA_KEY"
     chmod 600 "$WA_KEY"
   else
     # Unbound/revoked: no key means the plugin starts but opens no bridge.
     rm -f "$WA_KEY"
   fi
 
-  printf '%s|%s' "$relay" "$token" | sha256sum | cut -d' ' -f1 >"$WA_APPLIED"
+  printf '%s|%s' "$relay" "$token" | sha256sum | cut -d' ' -f1 | write_if_changed "$WA_APPLIED"
   chmod 600 "$WA_APPLIED"
 
   WA_RELAY_URL="$relay"
@@ -212,6 +227,17 @@ server_healthy() {
     "http://127.0.0.1:$PORT/api/info" >/dev/null 2>&1
 }
 
+# OpenCode 2.4+ initializes plugins lazily — on the first plugin RPC or tool
+# run, not at startup. A workspace used only through the WhatsApp panel never
+# triggers either, so the bridge (which reads the key once) never starts and
+# messages go unanswered. Fire the same RPC the dashboard sends when Chat
+# opens; the dispatch itself forces the registry to load, and the response is
+# irrelevant.
+wa_warm_plugins() {
+  curl -s -m 5 -u "opencode:$PASSWORD" -X POST -H "content-type: application/json" \
+    -d "{}" "http://127.0.0.1:$PORT/api/rpc/keepalive/ping" >/dev/null 2>&1 || true
+}
+
 start_serve() {
   # A tmux session survives stop/start inside the same container and keeps the
   # password it was started with, so always replace it. The WhatsApp env rides
@@ -257,17 +283,6 @@ start_serve() {
     fi
     sleep 1
   done
-}
-
-# OpenCode 2.4+ initializes plugins lazily — on the first plugin RPC or tool
-# run, not at startup. A workspace used only through the WhatsApp panel never
-# triggers either, so the bridge (which reads the key once) never starts and
-# messages go unanswered. Fire the same RPC the dashboard sends when Chat
-# opens; the dispatch itself forces the registry to load, and the response is
-# irrelevant.
-wa_warm_plugins() {
-  curl -s -m 5 -u "opencode:$PASSWORD" -X POST -H "content-type: application/json" \
-    -d "{}" "http://127.0.0.1:$PORT/api/rpc/keepalive/ping" >/dev/null 2>&1 || true
 }
 
 # ---- watcher mode ---------------------------------------------------------
