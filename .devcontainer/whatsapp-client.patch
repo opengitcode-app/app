@@ -1,0 +1,466 @@
+diff --git a/src/index.ts b/src/index.ts
+index faac4a7..dfa43f1 100644
+--- a/src/index.ts
++++ b/src/index.ts
+@@ -101,6 +101,41 @@ type ModelRef = { providerID: string; modelID: string; name?: string }
+
+ const modelKey = (m: ModelRef) => `${m.providerID}/${m.modelID}`
+
++const V2_CHAT_COMMANDS = [
++  "agents", "btw", "diff", "export", "find", "mcps", "plugins", "rename",
++  "skills", "stats", "timeline", "variants", "worktrees",
++] as const
++type V2ChatCommand = typeof V2_CHAT_COMMANDS[number]
++
++const COMMAND_ALIASES: Readonly<Record<string, string>> = {
++  "/continue": "/open", "/resume": "/open",
++  "/project": "/cd", "/projects": "/cd",
++  "/effort": "/variants", "/thinking": "/variants",
++  "/auth": "/connect", "/login": "/connect",
++  "/q": "/exit", "/quit": "/exit",
++  "/web": "/pair", "/fast": "/speed",
++}
++
++const TUI_ONLY: Readonly<Record<string, string>> = {
++  connect: "Provider sign-in needs the OpenCode credential dialog or CLI.",
++  debug: "This toggles the terminal debug panel.",
++  editor: "This opens the terminal's external editor for its current draft.",
++  exit: "There is no terminal client to close from WhatsApp.",
++  fork: "The server plugin API cannot fork session history.",
++  highlights: "Release highlights are a terminal dialog.",
++  pair: "Pair devices from an authenticated OpenCode client.",
++  redo: "The server plugin API cannot clear a staged revert.",
++  reload: "The server plugin API cannot reload the current location.",
++  restart: "Restart the service from an OpenCode terminal.",
++  settings: "This opens the terminal's settings dialog.",
++  speed: "The server plugin API has no session speed switch.",
++  terminal: "Interactive terminal panes cannot be rendered in chat.",
++  themes: "Themes apply to the terminal client.",
++  undo: "The server plugin API cannot stage a session revert.",
++  update: "Update OpenCode from its terminal or package manager.",
++  usage: "Provider account limits are not exposed to the server plugin.",
++}
++
+ /** The opencode operations the bridge needs; one adapter per plugin API version. */
+ interface Host {
+   /** V2: sessions in any project. V1: only the project the plugin loaded in. */
+@@ -115,6 +150,12 @@ interface Host {
+    * V2 ignores it because /model already switched the session). Resolves to an error description, or undefined.
+    */
+   prompt(sessionID: string, text: string, model?: ModelRef): Promise<string | undefined>
++  /** Run a registered OpenCode command in the current session. */
++  command(sessionID: string, name: string, text: string): Promise<void>
++  listCommands(directory?: string): Promise<readonly { name: string; description?: string }[]>
++  chatCommand?(name: V2ChatCommand, arg: string, directory: string, sessionID?: string): Promise<string>
++  /** Request the OpenCode context compaction operation. */
++  compact(sessionID: string): Promise<void>
+   /** Chat models from configured providers (V2: as configured for `directory`). */
+   listModels(directory?: string): Promise<ModelRef[]>
+   /** The model new sessions get when nothing else is chosen. */
+@@ -169,6 +210,12 @@ function clip(text: string, max: number) {
+   return text.length <= max ? text : text.slice(0, max - 1) + "…"
+ }
+
++function commandList(title: string, entries: string[]) {
++  if (!entries.length) return `${title}: none.`
++  const more = entries.length > 20 ? `\n… ${entries.length - 20} more` : ""
++  return `${title}:\n${entries.slice(0, 20).join("\n")}${more}`
++}
++
+ // Text inside ``` blocks can't contain ``` or the block breaks.
+ const fence = (text: string, max: number) => "```" + clip(text.replaceAll("```", "'''"), max) + "```"
+
+@@ -387,6 +434,31 @@ function hostV1(client: any): Host {
+       const res = await client.session.promptAsync({ path: { id: sessionID }, body })
+       return res?.error ? clip(JSON.stringify(res.error), 300) : undefined
+     },
++    async command(sessionID, name, text) {
++      const run = client.session.command
++      if (typeof run !== "function") throw new Error("This OpenCode version does not expose session commands.")
++      const res = await run.call(client.session, {
++        path: { id: sessionID },
++        body: { command: name, arguments: text },
++      })
++      if (res?.error) throw new Error(clip(JSON.stringify(res.error), 300))
++    },
++    async listCommands() {
++      const res = await client.command.list()
++      if (res?.error) throw new Error(clip(JSON.stringify(res.error), 300))
++      return res?.data ?? []
++    },
++    async compact(sessionID) {
++      const run = client.session.summarize
++      if (typeof run !== "function") throw new Error("This OpenCode version does not expose session compaction.")
++      const model = await this.sessionModel(sessionID) ?? await this.defaultModel()
++      if (!model) throw new Error("No model is available for compaction.")
++      const res = await run.call(client.session, {
++        path: { id: sessionID },
++        body: { providerID: model.providerID, modelID: model.modelID },
++      })
++      if (res?.error) throw new Error(clip(JSON.stringify(res.error), 300))
++    },
+     async listModels() {
+       const providers: any[] = (await client.config.providers())?.data?.providers ?? []
+       return providers.flatMap((p) =>
+@@ -517,6 +589,8 @@ class V2Registry {
+         })
+       case "permission.replied":
+         return bridge.onPermissionReplied(d.requestID)
++      case "session.execution.started":
++        return bridge.onExecutionStarted(d.sessionID)
+       case "session.execution.succeeded":
+         return bridge.onIdle(d.sessionID)
+       case "session.execution.failed":
+@@ -641,6 +715,110 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
+         return clip(String(e), 300)
+       }
+     },
++    async command(sessionID, name, text) {
++      await reg.any().session.command({ sessionID, name, text })
++    },
++    async listCommands(directory) {
++      const ctx: ContextV2 = reg.any()
++      return (await ctx.command.list({ location: { directory } })).data
++    },
++    async chatCommand(name, arg, directory, sessionID) {
++      const ctx: ContextV2 = reg.any()
++      const location = { directory }
++      switch (name) {
++        case "mcps": {
++          const { data } = await ctx.mcp.list({ location })
++          return commandList("MCP servers", data.map((server) => `${server.title ?? server.name} · ${server.status.status}`))
++        }
++        case "plugins": {
++          const { data } = await ctx.plugin.list({ location })
++          return commandList("Plugins", data.map((plugin) => `${plugin.id ?? plugin.source.type} · ${plugin.state.status}`))
++        }
++        case "skills": {
++          const { data } = await ctx.skill.list({ location })
++          return commandList("Skills", data.map((skill) => `${skill.name}${skill.description ? ` · ${clip(skill.description, 100)}` : ""}`))
++        }
++        case "diff": {
++          const mode = arg || "working"
++          if (mode !== "working" && mode !== "committed" && mode !== "branch") return "Usage: /diff [working | committed | branch]"
++          const { data } = await ctx.vcs.diff({ location, mode })
++          return commandList(`Diff (${mode})`, data.map((file) => file.patch
++            ? fence(file.patch, 2000)
++            : `${file.file} (+${file.additions} −${file.deletions})`))
++        }
++        case "agents": {
++          const { data } = await ctx.agent.list({ location })
++          const agents = data.filter((agent) => !agent.hidden && agent.mode !== "subagent")
++          if (!arg) return commandList("Agents · switch with /agents <id>", agents.map((agent) => `${agent.id} · ${agent.name}`))
++          const agent = agents.find((item) => item.id === arg)
++          if (!agent) return "Unknown agent. Use /agents to list available agents."
++          if (!sessionID) return "No active session. Use /new first."
++          await ctx.session.switchAgent({ sessionID, agent: agent.id })
++          return `Agent switched to ${agent.name}.`
++        }
++      }
++      if (!sessionID) return "No active session. Use /new or /use first."
++      switch (name) {
++        case "rename":
++          if (!arg) return "Usage: /rename <title>"
++          await ctx.session.update({ sessionID, title: arg })
++          return `Session renamed to ${arg}.`
++        case "btw": {
++          if (!arg) return "Usage: /btw <question>"
++          const reply = await ctx.session.generate({ sessionID, prompt: arg })
++          return reply.text || "No answer was returned."
++        }
++        case "stats": {
++          const { tokens, cost } = await ctx.session.get({ sessionID })
++          return `Session usage: ${tokens.input} input · ${tokens.output} output · ${tokens.reasoning} reasoning\n` +
++            `Cache: ${tokens.cache.read} read · ${tokens.cache.write} written\nCost: $${cost.toFixed(4)}`
++        }
++        case "worktrees": {
++          const { projectID } = await ctx.session.get({ sessionID })
++          const list = (await ctx.worktree.list({ projectID })).sort((a, b) => a.directory.localeCompare(b.directory))
++          if (!arg) return commandList("Worktrees · move with /worktrees <path>", list.map((item) => tilde(item.directory)))
++          const target = list.find((item) => item.directory === arg || tilde(item.directory) === arg)
++          if (!target) return "Unknown worktree. Use /worktrees to list available worktrees."
++          await ctx.session.move({ sessionID, directory: target.directory })
++          return `Move requested: ${tilde(target.directory)}.`
++        }
++        case "variants": {
++          const { model } = await ctx.session.get({ sessionID })
++          if (!model) return "No active model. Choose one with /model first."
++          const { data } = await ctx.model.list({ location, types: ["chat"] })
++          const variants = data.find((item) => item.id === model.id && item.providerID === model.providerID)?.variants ?? []
++          if (!arg) return commandList(`Variants (current: ${model.variant ?? "default"})`, ["default", ...variants.map((variant) => variant.id)])
++          if (arg !== "default" && !variants.some((variant) => variant.id === arg)) return "Unknown variant. Use /variants to list them."
++          await ctx.session.switchModel({ sessionID, model: { id: model.id, providerID: model.providerID, variant: arg === "default" ? undefined : arg } })
++          return `Model variant set to ${arg}.`
++        }
++        case "timeline":
++        case "find":
++        case "export": {
++          if (name === "find" && !arg) return "Usage: /find <text>"
++          const messages = (await ctx.session.context({ sessionID })).flatMap((message) => {
++            if (message.type === "user") return [{ role: "You", text: message.text }]
++            if (message.type !== "assistant") return []
++            const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n")
++            return text ? [{ role: "OpenCode", text }] : []
++          })
++          const found = name === "find"
++            ? messages.filter((message) => message.text.toLowerCase().includes(arg.toLowerCase()))
++            : messages
++          const lines = found.slice(-20).map(({ role, text }) => {
++            const excerpt = name === "export" ? clip(text, 1500) : clip(text.replace(/\s+/g, " "), 220)
++            return `${role}: ${excerpt}`
++          })
++          return commandList(
++            name === "find" ? "Matches in current context" : name === "export" ? "Recent session context" : "Timeline (current context)",
++            lines,
++          )
++        }
++      }
++    },
++    async compact(sessionID) {
++      await reg.any().session.compact({ sessionID })
++    },
+     async listModels(directory) {
+       const res = await reg.at(directory).model.list({ types: ["chat"] })
+       return ((res?.data ?? []) as any[])
+@@ -801,7 +979,7 @@ class Bridge {
+   private wamidByRequest = new Map<string, string>()
+   private questionsById = new Map<string, QuestionState>()
+   private questionsByWamid = new Map<string, QuestionState>()
+-  private awaiting = new Map<string, { since: number; wamid: string }>()
++  private awaiting = new Map<string, { since: number; wamid: string; expires?: number }>()
+   private typing = new Map<string, ReturnType<typeof setInterval>>()
+   private lastList: string[] = []
+   private lastProjects: string[] = []
+@@ -995,7 +1173,10 @@ class Bridge {
+
+   private setCurrent(id: string | undefined) {
+     if (id) this.state.sessions[this.key] = id
+-    else delete this.state.sessions[this.key]
++    else {
++      delete this.state.sessions[this.key]
++      if (this.host.multiProject) delete this.state.sessions[this.directory] // legacy V1 selection
++    }
+     this.save()
+   }
+
+@@ -1049,6 +1230,10 @@ class Bridge {
+     return created.id
+   }
+
++  private async commandDirectory(sessionID = this.current()) {
++    return (sessionID ? (await this.host.getSession(sessionID))?.directory : undefined) ?? this.cwd()
++  }
++
+   private async prompt(text: string, m: WaMessage) {
+     let sessionID: string
+     try {
+@@ -1057,7 +1242,7 @@ class Bridge {
+       await this.say(`⚠️ ${String(e)}`, m.id)
+       return
+     }
+-    if (!this.awaiting.has(sessionID)) this.awaiting.set(sessionID, { since: Date.now(), wamid: m.id })
++    if (!this.waitingForReply(sessionID)) this.awaiting.set(sessionID, { since: Date.now(), wamid: m.id })
+     const error = await this.host.prompt(sessionID, text, this.state.models[sessionID])
+     if (error) {
+       this.awaiting.delete(sessionID)
+@@ -1099,10 +1284,25 @@ class Bridge {
+     return id
+   }
+
++  private waitingForReply(sessionID: string) {
++    const wait = this.awaiting.get(sessionID)
++    if (wait?.expires && wait.expires <= Date.now()) {
++      this.awaiting.delete(sessionID)
++      return undefined
++    }
++    return wait
++  }
++
++  onExecutionStarted(sessionID: string | undefined) {
++    if (!sessionID) return
++    const wait = this.waitingForReply(sessionID)
++    if (wait) delete wait.expires
++  }
++
+   /** A turn ended. `hint` describes a failure/interruption reported by the event itself (V2). */
+   async onIdle(sessionID: string | undefined, hint?: string) {
+     if (!sessionID) return
+-    const wait = this.awaiting.get(sessionID)
++    const wait = this.waitingForReply(sessionID)
+     if (!wait) return
+     this.awaiting.delete(sessionID)
+     this.stopTyping(sessionID)
+@@ -1325,9 +1525,25 @@ class Bridge {
+   // ------------------------------------------------------------ commands
+
+   private async command(text: string, m: WaMessage) {
+-    const [cmd, ...rest] = text.split(/\s+/)
+-    const arg = rest.join(" ").trim()
+-    switch (cmd.toLowerCase()) {
++    const [cmd] = text.split(/\s+/, 1)
++    const arg = text.slice(cmd.length).trimStart()
++    const lower = cmd.toLowerCase()
++    const command = Object.hasOwn(COMMAND_ALIASES, lower) ? COMMAND_ALIASES[lower] : lower
++    switch (command === "/open" ? (arg ? "/use" : "/sessions") : command) {
++      case "/help":
++        return this.help(m)
++      case "/clear":
++        await this.switchSession(undefined)
++        return void (await this.say("Session closed in WhatsApp. Send a message to start a new one, or use /sessions.", m.id))
++      case "/commands": {
++        try {
++          const list = await this.host.listCommands(await this.commandDirectory())
++          return this.sendLong(commandList("Registered OpenCode commands", list.map((item) =>
++            `/${item.name}${item.description ? ` · ${clip(item.description, 140)}` : ""}`)), m.id)
++        } catch (e) {
++          return void (await this.say(`Could not list commands: ${clip(String(e), 350)}`, m.id))
++        }
++      }
+       case "/new": {
+         const created = await this.host.createSession(arg || "WhatsApp", this.cwd())
+         if (!created) return void (await this.say("⚠️ Could not create a session.", m.id))
+@@ -1378,6 +1594,22 @@ class Bridge {
+         return this.models(arg, m)
+       case "/model":
+         return this.model(arg, m)
++      case "/copy": {
++        const id = this.current()
++        if (!id) return void (await this.say("No active session.", m.id))
++        const reply = await this.host.finalReply(id, 0)
++        return this.sendLong(reply.text || "No assistant reply to copy.", m.id)
++      }
++      case "/compact": {
++        const id = this.current()
++        if (!id) return void (await this.say("No active session to compact.", m.id))
++        try {
++          await this.host.compact(id)
++          return void (await this.say("🗜️ Compaction requested. It will run at the next step boundary.", m.id))
++        } catch (e) {
++          return void (await this.say(`⚠️ Could not compact this session: ${clip(String(e), 350)}`, m.id))
++        }
++      }
+       case "/stop": {
+         const id = this.current()
+         if (!id) return void (await this.say("No active session.", m.id))
+@@ -1399,27 +1631,94 @@ class Bridge {
+           m.id,
+         ))
+       }
+-      default:
+-        return void (await this.say(
+-          [
+-            "*opencode over WhatsApp*",
+-            "Any text → prompt the current session",
+-            "/new [title] · new session",
+-            "/sessions · list recent sessions",
+-            "/use <n> · switch session",
+-            ...(this.host.multiProject ? ["/cd [n | path] · pick the project for new sessions"] : []),
+-            "/models [text] · list models (filter by text)",
+-            "/model [n | provider/model] · show or switch this session's model",
+-            "/stop · abort the running turn",
+-            "/status · directory, session, approvals",
+-            "",
+-            "Approvals: react 👍 once · ✅ always · 👎 reject (or reply y / a / n)",
+-            "Questions: reply with a number (1,3 for several) or your own answer · /skip dismisses",
+-          ].join("\n"),
+-          m.id,
+-        ))
++      default: {
++        if (command === "/") return this.help(m)
++        const name = command.slice(1)
++        if (Object.hasOwn(TUI_ONLY, name)) return void (await this.say(`${cmd}: ${TUI_ONLY[name]}`, m.id))
++        const extra = V2_CHAT_COMMANDS.find((item) => item === name)
++        if (extra) {
++          if (!this.host.chatCommand) return void (await this.say(`${cmd} requires OpenCode V2.`, m.id))
++          const sessionID = this.current()
++          const chatCommand = this.host.chatCommand.bind(this.host)
++          const reply = this.commandDirectory(sessionID).then((directory) => chatCommand(extra, arg, directory, sessionID)).then(
++            (result) => this.sendLong(result, m.id),
++            (error) => this.say(`${cmd} failed: ${clip(String(error), 350)}`, m.id),
++          )
++          // A side question can wait on a provider without blocking other messages.
++          if (extra !== "btw") await reply
++          else void reply.catch(() => {})
++          return
++        }
++        return this.runRegisteredCommand(cmd.slice(1), arg, m)
++      }
+     }
+   }
++
++  private async runRegisteredCommand(name: string, arg: string, m: WaMessage) {
++    try {
++      const directory = await this.commandDirectory()
++      const list = await this.host.listCommands(directory)
++      if (!list.some((entry) => entry.name === name)) {
++        return void (await this.say(`Unknown command /${name}. Use /help or /commands.`, m.id))
++      }
++      const sessionID = await this.ensureSession()
++      await this.say(`Running /${name}…`, m.id)
++      const since = Date.now()
++      // Some registered operations do not start a turn. Do not associate
++      // unrelated future replies with a command that never started one.
++      const wait = { since, wamid: m.id, expires: since + 60_000 }
++      if (!this.waitingForReply(sessionID)) this.awaiting.set(sessionID, wait)
++      // V1 waits for the turn, and a registered executor can take time on V2.
++      // Keep polling WhatsApp so the user can answer approvals or stop the turn.
++      void this.host.command(sessionID, name, arg).catch(async (e) => {
++        if (this.awaiting.get(sessionID) === wait) {
++          this.awaiting.delete(sessionID)
++          this.stopTyping(sessionID)
++        }
++        await this.say(`/${name} failed: ${clip(String(e), 350)}`, m.id)
++      }).catch(() => {})
++    } catch (e) {
++      await this.say(`/${name} could not run: ${clip(String(e), 350)}`, m.id)
++    }
++  }
++
++  private async help(m: WaMessage) {
++    return void (await this.say(
++      [
++        "*opencode over WhatsApp*",
++        "Any text → prompt the current session",
++        "/new [title] · new session",
++        "/sessions · list recent sessions (/open, /resume and /continue also accept a session number)",
++        "/use <n> · switch session",
++        "/clear · leave the session without deleting it",
++        ...(this.host.multiProject ? ["/cd [n | path] · pick the project for new sessions"] : []),
++        "/models [text] · list models (filter by text)",
++        "/model [n | provider/model] · show or switch this session's model",
++        "/compact · compact the current session",
++        "/copy · send the last assistant reply",
++        "/stop · abort the running turn",
++        "/status · directory, session, approvals",
++        ...(this.host.chatCommand ? [
++          "/rename <title> · rename the session",
++          "/btw <question> · answer without changing session history",
++          "/agents [id] · list or switch agents",
++          "/variants [id | default] · list or switch model variants",
++          "/diff [working | committed | branch] · show a text diff",
++          "/find <text> · search current context",
++          "/timeline · show recent turns",
++          "/export · send recent context as text",
++          "/stats · session token usage and cost",
++          "/mcps, /plugins, /skills · list project resources",
++          "/worktrees [path] · list worktrees or move the session",
++        ] : []),
++        "/commands · list other registered commands you can run",
++        "",
++        "Approvals: react 👍 once · ✅ always · 👎 reject (or reply y / a / n)",
++        "Questions: reply with a number (1,3 for several) or your own answer · /skip dismisses",
++      ].join("\n"),
++      m.id,
++    ))
++  }
+ }
+
+ // ---------------------------------------------------------------- plugin entrypoints
+@@ -1503,6 +1802,7 @@ const server: PluginV1 = async (input, options) => {
+ const V2_EVENTS = [
+   "permission.asked",
+   "permission.replied",
++  "session.execution.started",
+   "session.execution.succeeded",
+   "session.execution.failed",
+   "session.execution.interrupted",

@@ -51,8 +51,10 @@ WA_CLIENT_STATE="$XDG_DATA_HOME/wa-client-state"
 WA_FUNCTIONS_URL="${WA_FUNCTIONS_URL:-https://jflpqcngrardxkffpwgm.supabase.co/functions/v1}"
 WA_CLIENT_SHA="f70b16d41055fece5f90b0ff8713f7a59aa1a598"
 WA_CLIENT_RAW="https://raw.githubusercontent.com/DanManN/opencode-whatsapp/${WA_CLIENT_SHA}"
+WA_CLIENT_REV="${WA_CLIENT_SHA}+commands.1"
 WA_WATCH_INTERVAL="${WA_WATCH_INTERVAL:-60}"
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+WA_CLIENT_PATCH="$(dirname "$SELF")/whatsapp-client.patch"
 
 WA_RELAY_URL=""
 WA_TOKEN=""
@@ -113,10 +115,14 @@ wa_apply() {
   fi
 }
 
+wa_client_patch() {
+  git -C "$1" apply "$WA_CLIENT_PATCH"
+}
+
 # Installs the pinned client into a persistent local plugin package directory.
 wa_client_install() {
   if [ -f "$WA_CLIENT_DIR/.sha" ] &&
-    [ "$(cat "$WA_CLIENT_DIR/.sha" 2>/dev/null || true)" = "$WA_CLIENT_SHA" ] &&
+    [ "$(cat "$WA_CLIENT_DIR/.sha" 2>/dev/null || true)" = "$WA_CLIENT_REV" ] &&
     [ -f "$WA_CLIENT_DIR/src/index.ts" ]; then
     return 0
   fi
@@ -126,7 +132,8 @@ wa_client_install() {
   mkdir -p "$tmp/src"
 
   if curl -fsSL -m 20 "$WA_CLIENT_RAW/package.json" -o "$tmp/package.json" 2>/dev/null &&
-    curl -fsSL -m 40 "$WA_CLIENT_RAW/src/index.ts" -o "$tmp/src/index.ts" 2>/dev/null; then
+    curl -fsSL -m 40 "$WA_CLIENT_RAW/src/index.ts" -o "$tmp/src/index.ts" 2>/dev/null &&
+    wa_client_patch "$tmp"; then
     # The upstream package.json lists devDependencies for typechecking. The
     # source has no runtime imports, so keep the package metadata minimal: no
     # dependency install on first load.
@@ -141,13 +148,13 @@ with open(path, "w") as f:
     json.dump(keep, f, indent=2)
     f.write("\n")
 PY
-    printf '%s' "$WA_CLIENT_SHA" >"$tmp/.sha"
+    printf '%s' "$WA_CLIENT_REV" >"$tmp/.sha"
     rm -rf "$WA_CLIENT_DIR"
     mv "$tmp" "$WA_CLIENT_DIR"
-    echo "wa-client: installed ${WA_CLIENT_SHA:0:7}"
+    echo "wa-client: installed ${WA_CLIENT_REV}"
   else
     rm -rf "$tmp"
-    echo "wa-client: download failed (non-fatal)"
+    echo "wa-client: download or patch failed (non-fatal)"
   fi
 }
 
