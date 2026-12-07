@@ -145139,8 +145139,8 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       return;
     }
     const n = rows.length;
-    const body = `\u{1F4F1} Your workspace isn't running, so I can't respond yet.
-${n} message${n === 1 ? " is" : "s are"} saved \u2014 start it from the dashboard and you'll get responses.`;
+    const body = `\u{1F4F1} Your workspace isn't running, so I can't respond right now.
+Start it from the dashboard, then resend your message${n > 1 ? "s" : ""} \u2014 I only see new ones.`;
     const sent = await this.sendText(body, void 0, 8e3);
     if (!sent.ok) {
       this.log("notice.failed", { error: sent.error });
@@ -145454,8 +145454,8 @@ This page refreshes every 15 s for a fresh QR.</p>
       return json({ ok: true, connection: "open", fresh: true, unnotified: rows.length });
     }
     const n = rows.length;
-    const body = `\u{1F4F1} Your workspace isn't running, so I can't respond yet.
-${n} message${n === 1 ? " is" : "s are"} saved \u2014 start it from the dashboard and you'll get responses.`;
+    const body = `\u{1F4F1} Your workspace isn't running, so I can't respond right now.
+Start it from the dashboard, then resend your message${n > 1 ? "s" : ""} \u2014 I only see new ones.`;
     const sent = await this.sendText(body, void 0, 5e3);
     if (!sent.ok) {
       this.log("catchup.notice_failed", { error: sent.error });
