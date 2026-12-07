@@ -248,6 +248,7 @@ start_serve() {
   for i in $(seq 1 45); do
     # /api/info answers 200 only when the server accepts the password.
     if server_healthy; then
+      wa_warm_plugins
       return 0
     fi
     if [ "$i" -eq 45 ]; then
@@ -256,6 +257,17 @@ start_serve() {
     fi
     sleep 1
   done
+}
+
+# OpenCode 2.4+ initializes plugins lazily — on the first plugin RPC or tool
+# run, not at startup. A workspace used only through the WhatsApp panel never
+# triggers either, so the bridge (which reads the key once) never starts and
+# messages go unanswered. Fire the same RPC the dashboard sends when Chat
+# opens; the dispatch itself forces the registry to load, and the response is
+# irrelevant.
+wa_warm_plugins() {
+  curl -s -m 5 -u "opencode:$PASSWORD" -X POST -H "content-type: application/json" \
+    -d "{}" "http://127.0.0.1:$PORT/api/rpc/keepalive/ping" >/dev/null 2>&1 || true
 }
 
 # ---- watcher mode ---------------------------------------------------------
