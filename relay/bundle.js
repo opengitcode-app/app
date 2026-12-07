@@ -145132,10 +145132,12 @@ var WhatsSession = class _WhatsSession extends DurableObject {
    * notified; a failed send is retried on the next listening tick.
    */
   async noticeDown() {
-    if (this.pollInFlight) return;
-    if (Date.now() - this.lastPollAt < 8e3) return;
     const rows = this.inbound.unnotified(50);
-    if (!rows.length) return;
+    const why = this.pollInFlight ? "polling" : Date.now() - this.lastPollAt < 8e3 ? "client-live" : rows.length ? "" : "no-rows";
+    if (why) {
+      this.log("notice.skip", { why, rows: rows.length });
+      return;
+    }
     const n = rows.length;
     const body = `\u{1F4F1} Your workspace isn't running, so I can't respond yet.
 ${n} message${n === 1 ? " is" : "s are"} saved \u2014 start it from the dashboard and you'll get responses.`;
@@ -145148,17 +145150,21 @@ ${n} message${n === 1 ? " is" : "s are"} saved \u2014 start it from the dashboar
     await this.idle().catch(() => {
     });
   }
-  /** Sets the alarm only when that moves it earlier; alarms are single-shot. */
+  /** Sets the alarm only when that moves it earlier; alarms are single-shot.
+   * During a firing alarm, getAlarm() returns that (past) timestamp — treat
+   * it as absent, or the earliest-wins check would skip every re-arm and the
+   * loop would die after one tick (observed live). */
   async armAt(target) {
     const existing = await this.ctx.storage.getAlarm();
-    if (existing === null || existing > target) {
+    if (existing === null || existing <= Date.now() || existing > target) {
       await this.ctx.storage.setAlarm(target);
     }
   }
   /** A prompt with no live poller gets its notice check ~7 s later. */
   scheduleNotice() {
-    this.ctx.waitUntil(this.armAt(Date.now() + 7e3).catch(() => {
-    }));
+    this.ctx.waitUntil(
+      this.armAt(Date.now() + 7e3).then(() => this.log("notice.armed", {})).catch((error) => this.log("notice.arm_failed", { error: String(error) }))
+    );
   }
   /**
    * The listening loop replaces the cron: while the client is down the DO
