@@ -49,6 +49,7 @@ WA_FUNCTIONS_URL="${WA_FUNCTIONS_URL:-https://jflpqcngrardxkffpwgm.supabase.co/f
 WA_CLIENT_SHA="f70b16d41055fece5f90b0ff8713f7a59aa1a598"
 WA_CLIENT_RAW="https://raw.githubusercontent.com/DanManN/opencode-whatsapp/${WA_CLIENT_SHA}"
 WA_WATCH_INTERVAL="${WA_WATCH_INTERVAL:-60}"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 
 WA_RELAY_URL=""
 WA_TOKEN=""
@@ -206,12 +207,21 @@ os.replace(tmp, path)
 PY
 }
 
+server_healthy() {
+  curl -fsS -m 3 -u "opencode:$PASSWORD" \
+    "http://127.0.0.1:$PORT/api/info" >/dev/null 2>&1
+}
+
 start_serve() {
   # A tmux session survives stop/start inside the same container and keeps the
   # password it was started with, so always replace it. The WhatsApp env rides
   # in the command string (a surviving tmux server would not import new env).
   tmux kill-session -t opencode-server 2>/dev/null || true
-  pkill -f "opencode serve.*--port $PORT" 2>/dev/null || true
+
+  # Match only a real opencode process: the tmux server keeps the command
+  # string in its own argv, so the old loose pattern killed the tmux server —
+  # and the watcher living in it — every time the binding changed.
+  pkill -f "^opencode serve .*--port $PORT" 2>/dev/null || true
 
   for _ in $(seq 1 15); do
     ss -ltn "( sport = :$PORT )" | grep -q LISTEN || break
@@ -228,18 +238,19 @@ start_serve() {
     prefix="WHATSAPP_AGENT_BASE_URL=$WA_RELAY_URL "
   fi
 
+  # exec: the pane process becomes opencode itself, so nothing is left behind
+  # by a wrapper shell and the `^opencode serve` cleanup can match it.
   tmux new-session -d -s opencode-server \
-    "${prefix}opencode serve --hostname 0.0.0.0 --port $PORT --cors $CORS_ORIGIN >> /tmp/opencode-serve.log 2>&1"
+    "${prefix}exec opencode serve --hostname 0.0.0.0 --port $PORT --cors $CORS_ORIGIN >> /tmp/opencode-serve.log 2>&1"
 
   local i
-  for i in $(seq 1 30); do
+  # A cold first start can take longer than 30 s; the watcher retries anyway.
+  for i in $(seq 1 45); do
     # /api/info answers 200 only when the server accepts the password.
-    if curl -fsS -u "opencode:$PASSWORD" \
-      "http://127.0.0.1:$PORT/api/info" \
-      >/dev/null 2>&1; then
+    if server_healthy; then
       return 0
     fi
-    if [ "$i" -eq 30 ]; then
+    if [ "$i" -eq 45 ]; then
       echo "ERROR: OpenCode failed to start; see /tmp/opencode-serve.log"
       return 1
     fi
@@ -276,6 +287,11 @@ if [ "${1:-}" = "--watch" ]; then
         echo "[$(date -Is)] binding changed (bound=$([ -n "$WA_TOKEN" ] && echo yes || echo no)); restarting"
         start_serve || echo "[$(date -Is)] restart failed"
       fi
+    elif ! server_healthy; then
+      # A cold boot can lose the first start; the watcher is the only process
+      # that can notice and repair it without waiting for a binding change.
+      echo "[$(date -Is)] server not answering; restarting"
+      start_serve || echo "[$(date -Is)] restart failed"
     fi
   done
 fi
@@ -289,21 +305,23 @@ if [ "$rc" = 1 ]; then
   echo "wa-config: fetch failed (non-fatal)"
 fi
 
-wa_client_install
-wa_config_merge
+wa_client_install || echo "wa-client: install failed (non-fatal)"
+wa_config_merge || echo "wa-client: config merge failed (non-fatal)"
 
-start_serve
+start_serve || echo "OpenCode: start failed; the watcher will retry"
 
-# Replace any watcher from a previous boot, then start a fresh one.
-pkill -f "start-opencode.sh --watch" 2>/dev/null || true
-nohup bash "$(cd "$(dirname "$0")" && pwd)/start-opencode.sh" --watch >/dev/null 2>&1 &
+# The watcher has to outlive postStartCommand. The Codespaces agent reaps the
+# command's process group when it returns, which silently killed the old
+# `nohup ... &` watcher before its first log line. setsid gives it its own
+# session; tmux would refuse to nest the server it later restarts.
+setsid -f bash "$SELF" --watch </dev/null >>/tmp/wa-watch.log 2>&1
 echo "wa-watch: started (interval ${WA_WATCH_INTERVAL}s)"
 
 # Port visibility resets to private on every restart, and the tunnels API can
-# reject the update while the codespace is still Starting. Retry in the
-# background: postStartCommand must return before the codespace is Available.
+# reject the update while the codespace is still Starting. Retry detached:
+# postStartCommand must return before the codespace is Available.
 if [ -n "${CODESPACE_NAME:-}" ]; then
-  nohup bash -c "
+  setsid -f bash -c "
     for i in \$(seq 1 60); do
       if gh codespace ports visibility '${PORT}:public' -c '${CODESPACE_NAME}' >/dev/null 2>&1; then
         echo \"published port ${PORT} public on attempt \$i\"
@@ -312,7 +330,7 @@ if [ -n "${CODESPACE_NAME:-}" ]; then
       sleep 5
     done
     echo 'could not publish port ${PORT} public'
-  " >/tmp/opencode-port.log 2>&1 &
+  " </dev/null >>/tmp/opencode-port.log 2>&1
 fi
 
 echo "OpenCode ready on port $PORT (whatsapp: $([ -n "$WA_TOKEN" ] && echo bound || echo unbound))"
