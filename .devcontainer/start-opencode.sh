@@ -290,13 +290,14 @@ start_serve() {
 if [ "${1:-}" = "--watch" ]; then
   exec >>/tmp/wa-watch.log 2>&1
   echo "[$(date -Is)] watcher up (interval ${WA_WATCH_INTERVAL}s)"
-  n=0
+  WA_FAST_INTERVAL=15
+  WA_FAST_WINDOW=300 # 15 s for five minutes after boot or a binding change
+  fast_until=$((SECONDS + WA_FAST_WINDOW))
   while :; do
-    # Poll fast right after boot (a connect usually happens within minutes),
-    # then settle to the steady interval to stay cheap on function invocations.
-    n=$((n + 1))
-    if [ "$n" -le 20 ]; then
-      sleep 15
+    # Poll fast after boot and after every bind/rebind (a connect usually
+    # happens within minutes), then settle to the cheap steady interval.
+    if [ "$SECONDS" -lt "$fast_until" ]; then
+      sleep "$WA_FAST_INTERVAL"
     else
       sleep "$WA_WATCH_INTERVAL"
     fi
@@ -312,6 +313,7 @@ if [ "${1:-}" = "--watch" ]; then
         echo "[$(date -Is)] fetch error; state unchanged"
       else
         echo "[$(date -Is)] binding changed (bound=$([ -n "$WA_TOKEN" ] && echo yes || echo no)); restarting"
+        fast_until=$((SECONDS + WA_FAST_WINDOW))
         start_serve || echo "[$(date -Is)] restart failed"
       fi
     elif ! server_healthy; then

@@ -144886,6 +144886,9 @@ function safe(v, depth = 0) {
 }
 __name(safe, "safe");
 var REPLY_TEXT = "DO reply - self-chat delivery test";
+var WELCOME_MESSAGE = "OpenCode is linked. Message me here to ask about your code, debug errors, or make changes.";
+var BIND_NOTICE_GRACE_MS = 12e4;
+var BIND_CURSOR_GRACE_MS = 3e5;
 var WhatsSession = class _WhatsSession extends DurableObject {
   static {
     __name(this, "WhatsSession");
@@ -144902,6 +144905,11 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   sentIds = /* @__PURE__ */ new Set();
   autoReply = false;
   linkSecret = "";
+  boundAt = 0;
+  bindCursor = null;
+  welcomePending = false;
+  bindLoaded = false;
+  welcomeSending = false;
   async health() {
     return json({
       ok: true,
@@ -144912,6 +144920,54 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       },
       ts: (/* @__PURE__ */ new Date()).toISOString()
     });
+  }
+  /** Bind state is persisted because a DO instance is evicted often. */
+  async loadBind() {
+    if (this.bindLoaded) return;
+    this.boundAt = await this.ctx.storage.get("boundAt") ?? 0;
+    this.bindCursor = await this.ctx.storage.get("bindCursor") ?? null;
+    this.welcomePending = await this.ctx.storage.get("welcomePending") === true;
+    this.bindLoaded = true;
+  }
+  /**
+   * A bind just rotated the bearer. The relay owns the welcome (the old client
+   * sent it while the rotation was still bringing the socket down) and remembers
+   * the feed cursor, so messages sent during the workspace restart are delivered.
+   */
+  async bind() {
+    await this.loadBind();
+    const now = Date.now();
+    const cursor = this.inbound.maxSeq();
+    this.boundAt = now;
+    this.bindCursor = cursor;
+    this.welcomePending = true;
+    await this.ctx.storage.put({ boundAt: now, bindCursor: cursor, welcomePending: true });
+    this.log("bind", { cursor });
+    if (this.connection === "open") this.ctx.waitUntil(this.sendWelcome());
+    return json({ ok: true, boundAt: now, bindCursor: cursor, connection: this.connection });
+  }
+  /** Sends the one welcome per bind; retried on reconnect/alarm while pending. */
+  async sendWelcome() {
+    await this.loadBind();
+    if (!this.welcomePending || this.welcomeSending) return;
+    this.welcomeSending = true;
+    try {
+      const sent = await this.sendText(WELCOME_MESSAGE, void 0, 0);
+      if (!sent.ok) {
+        this.log("welcome.failed", { error: sent.error });
+        return;
+      }
+      this.welcomePending = false;
+      await this.ctx.storage.put("welcomePending", false);
+      this.log("welcome.sent", { id: sent.id });
+    } finally {
+      this.welcomeSending = false;
+    }
+  }
+  /** True until the first poll after a bind, while the workspace may still be restarting. */
+  async bindGrace() {
+    await this.loadBind();
+    return this.boundAt > 0 && Date.now() - this.boundAt < BIND_NOTICE_GRACE_MS && this.lastPollAt < this.boundAt;
   }
   // ---------- persistence (DO SQLite) ----------
   async loadCreds() {
@@ -145040,6 +145096,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         );
         void this.saveCreds();
         this.lastQr = null;
+        this.ctx.waitUntil(this.sendWelcome());
       }
       this.log("connection.update", { connection, qrPresent: qr !== void 0 });
     });
@@ -145118,6 +145175,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
           await new Promise((resolve) => setTimeout(resolve, 4e3));
         }
       }
+      await this.sendWelcome();
       await this.noticeDown();
     } catch (error) {
       this.log("notice.error", String(error));
@@ -145133,6 +145191,10 @@ var WhatsSession = class _WhatsSession extends DurableObject {
    */
   async noticeDown() {
     const rows = this.inbound.unnotified(50);
+    if (await this.bindGrace()) {
+      this.log("notice.skip", { why: "bind-grace", rows: rows.length });
+      return;
+    }
     const why = this.pollInFlight ? "polling" : Date.now() - this.lastPollAt < 8e3 ? "client-live" : rows.length ? "" : "no-rows";
     if (why) {
       this.log("notice.skip", { why, rows: rows.length });
@@ -145189,6 +145251,7 @@ Start it from the dashboard, then resend your message${n > 1 ? "s" : ""} \u2014 
   }
   // ---------- endpoints ----------
   async status() {
+    await this.loadBind();
     return json({
       ok: true,
       connection: this.connection,
@@ -145199,6 +145262,9 @@ Start it from the dashboard, then resend your message${n > 1 ? "s" : ""} \u2014 
       messageCount: this.messages.length,
       pendingIngest: this.inbound.pendingCount(),
       sentIdsTracked: this.sentIds.size,
+      boundAt: this.boundAt,
+      bindCursor: this.bindCursor,
+      welcomePending: this.welcomePending,
       recentEvents: this.events.slice(-10)
     });
   }
@@ -145320,8 +145386,10 @@ This page refreshes every 15 s for a fresh QR.</p>
     }
   }
   async updatesLoop(limit, timeoutSec, offset) {
+    await this.loadBind();
     const poll = ++this.agentPollGen;
-    const cursor = offset === null ? this.inbound.maxSeq() : Math.max(offset, 0);
+    const bindActive = this.bindCursor !== null && this.boundAt > 0 && Date.now() - this.boundAt < BIND_CURSOR_GRACE_MS;
+    const cursor = bindActive ? this.bindCursor : offset === null ? this.inbound.maxSeq() : Math.max(offset, 0);
     const cap = limit <= 0 ? 50 : Math.min(limit, 100);
     const deadline = Date.now() + Math.min(Math.max(timeoutSec, 0), 25) * 1e3;
     let rows = this.inbound.after(cursor, cap);
@@ -145333,6 +145401,11 @@ This page refreshes every 15 s for a fresh QR.</p>
       rows = this.inbound.after(cursor, cap);
     }
     if (!rows.length) return new Response(null, { status: 204 });
+    if (bindActive) {
+      this.bindCursor = null;
+      await this.ctx.storage.delete("bindCursor");
+      this.log("bind.cursor_consumed", { cursor });
+    }
     this.inbound.markNotified(rows.map((row) => row.seq));
     const account = rows[0].account.split("@")[0];
     return json({
@@ -145442,6 +145515,9 @@ This page refreshes every 15 s for a fresh QR.</p>
     await new Promise((resolve) => setTimeout(resolve, 6e3));
     const rows = this.inbound.unnotified(50);
     if (!rows.length) return json({ ok: true, connection: "open", fresh: true, unnotified: 0 });
+    if (await this.bindGrace()) {
+      return json({ ok: true, connection: "open", fresh: true, grace: true, unnotified: rows.length });
+    }
     if (this.pollInFlight) {
       return json({ ok: true, connection: "open", fresh: true, unnotified: rows.length });
     }
@@ -145555,6 +145631,10 @@ Start it from the dashboard, then resend your message${n > 1 ? "s" : ""} \u2014 
     this.creds = null;
     this.sentIds.clear();
     this.messages = [];
+    this.boundAt = 0;
+    this.bindCursor = null;
+    this.welcomePending = false;
+    this.bindLoaded = false;
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     this.inbound = new InboundQueue(this.ctx.storage, this.env);
@@ -145625,10 +145705,13 @@ var index_default = {
             return agentError(400, 131009, "Missing or malformed required fields", "POST /agent/v1/statuses requires a JSON body");
           }
           return stub.agentStatus(await req.json().catch(() => null));
+        case "/agent/v1/bind":
+          if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
+          return stub.bind();
         case "/catchup":
           return stub.catchup();
         default:
-          return json({ ok: false, routes: ["/health", "/pair", "/link", "/paircode", "/status", "/send", "/respond", "/autoreply", "/messages", "/idle", "/reset", "/catchup", "/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses"] }, 404);
+          return json({ ok: false, routes: ["/health", "/pair", "/link", "/paircode", "/status", "/send", "/respond", "/autoreply", "/messages", "/idle", "/reset", "/catchup", "/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind"] }, 404);
       }
     } catch (e) {
       return json(
