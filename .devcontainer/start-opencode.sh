@@ -51,9 +51,10 @@ WA_CLIENT_STATE="$XDG_DATA_HOME/wa-client-state"
 WA_FUNCTIONS_URL="${WA_FUNCTIONS_URL:-https://jflpqcngrardxkffpwgm.supabase.co/functions/v1}"
 WA_CLIENT_SHA="f70b16d41055fece5f90b0ff8713f7a59aa1a598"
 WA_CLIENT_RAW="https://raw.githubusercontent.com/DanManN/opencode-whatsapp/${WA_CLIENT_SHA}"
-WA_CLIENT_REV="${WA_CLIENT_SHA}+compact.1"
+WA_CLIENT_REV="${WA_CLIENT_SHA}+commands.1"
 WA_WATCH_INTERVAL="${WA_WATCH_INTERVAL:-60}"
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+WA_CLIENT_PATCH="$(dirname "$SELF")/whatsapp-client.patch"
 
 WA_RELAY_URL=""
 WA_TOKEN=""
@@ -114,58 +115,8 @@ wa_apply() {
   fi
 }
 
-# Apply /compact to the pinned client until the upstream pin includes it.
-# Keep this in the script so workspace provisioning can copy it as one file.
 wa_client_patch() {
-  git -C "$1" apply <<'PATCH'
-diff --git a/src/index.ts b/src/index.ts
---- a/src/index.ts
-+++ b/src/index.ts
-@@ -123,6 +123,7 @@
-   sessionModel(sessionID: string): Promise<ModelRef | undefined>
-   /** Switches the session's model. Resolves to an error description, or undefined. */
-   setModel(sessionID: string, model: ModelRef): Promise<string | undefined>
-+  compact?(sessionID: string): Promise<void>
-   abort(sessionID: string): Promise<void>
-   /** Text of the last assistant message created at or after `since`. */
-   finalReply(sessionID: string, since: number): Promise<{ text: string; error?: string }>
-@@ -667,6 +668,9 @@
-         return clip(String(e), 300)
-       }
-     },
-+    async compact(sessionID) {
-+      await reg.any().session.compact({ sessionID })
-+    },
-     async abort(sessionID) {
-       await reg.any().session.interrupt({ sessionID })
-     },
-@@ -1378,6 +1382,17 @@
-         return this.models(arg, m)
-       case "/model":
-         return this.model(arg, m)
-+      case "/compact": {
-+        const id = this.current()
-+        if (!id) return void (await this.say("No active session to compact. Use /new or /use first.", m.id))
-+        if (!this.host.compact) return void (await this.say("Compaction requires OpenCode V2.", m.id))
-+        try {
-+          await this.host.compact(id)
-+        } catch (e) {
-+          return void (await this.say(`Could not compact this session: ${clip(String(e), 350)}`, m.id))
-+        }
-+        return void (await this.say("Compaction requested.", m.id))
-+      }
-       case "/stop": {
-         const id = this.current()
-         if (!id) return void (await this.say("No active session.", m.id))
-@@ -1410,6 +1425,7 @@
-             ...(this.host.multiProject ? ["/cd [n | path] · pick the project for new sessions"] : []),
-             "/models [text] · list models (filter by text)",
-             "/model [n | provider/model] · show or switch this session's model",
-+            ...(this.host.compact ? ["/compact · compact the current session"] : []),
-             "/stop · abort the running turn",
-             "/status · directory, session, approvals",
-             "",
-PATCH
+  git -C "$1" apply "$WA_CLIENT_PATCH"
 }
 
 # Installs the pinned client into a persistent local plugin package directory.
