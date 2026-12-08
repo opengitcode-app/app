@@ -5918,7 +5918,7 @@ var require_session_builder = __commonJS({
     var BaseKeyType = require_base_key_type();
     var ChainType = require_chain_type();
     var SessionRecord3 = require_session_record();
-    var crypto = require_crypto2();
+    var crypto2 = require_crypto2();
     var curve2 = require_curve();
     var errors2 = require_errors();
     var queueJob = require_queue_job();
@@ -6042,7 +6042,7 @@ var require_session_builder = __commonJS({
           const a4 = curve2.calculateAgreement(theirEphemeralPubKey, ourEphemeralKey.privKey);
           sharedSecret.set(new Uint8Array(a4), 32 * 4);
         }
-        const masterKey = crypto.deriveSecrets(
+        const masterKey = crypto2.deriveSecrets(
           Buffer.from(sharedSecret),
           Buffer.alloc(32),
           Buffer.from("WhisperText")
@@ -6071,7 +6071,7 @@ var require_session_builder = __commonJS({
       calculateSendingRatchet(session, remoteKey) {
         const ratchet = session.currentRatchet;
         const sharedSecret = curve2.calculateAgreement(remoteKey, ratchet.ephemeralKeyPair.privKey);
-        const masterKey = crypto.deriveSecrets(sharedSecret, ratchet.rootKey, Buffer.from("WhisperRatchet"));
+        const masterKey = crypto2.deriveSecrets(sharedSecret, ratchet.rootKey, Buffer.from("WhisperRatchet"));
         session.addChain(ratchet.ephemeralKeyPair.pubKey, {
           messageKeys: {},
           chainKey: {
@@ -6680,7 +6680,7 @@ var require_session_cipher = __commonJS({
     var ProtocolAddress3 = require_protocol_address();
     var SessionBuilder3 = require_session_builder();
     var SessionRecord3 = require_session_record();
-    var crypto = require_crypto2();
+    var crypto2 = require_crypto2();
     var curve2 = require_curve();
     var errors2 = require_errors();
     var protobufs = require_protobufs();
@@ -6751,7 +6751,7 @@ var require_session_cipher = __commonJS({
             throw new Error("Tried to encrypt on a receiving chain");
           }
           this.fillMessageKeys(chain, chain.chainKey.counter + 1);
-          const keys = crypto.deriveSecrets(
+          const keys = crypto2.deriveSecrets(
             chain.messageKeys[chain.chainKey.counter],
             Buffer.alloc(32),
             Buffer.from("WhisperMessageKeys")
@@ -6761,14 +6761,14 @@ var require_session_cipher = __commonJS({
           msg.ephemeralKey = session.currentRatchet.ephemeralKeyPair.pubKey;
           msg.counter = chain.chainKey.counter;
           msg.previousCounter = session.currentRatchet.previousCounter;
-          msg.ciphertext = crypto.encrypt(keys[0], data, keys[2].slice(0, 16));
+          msg.ciphertext = crypto2.encrypt(keys[0], data, keys[2].slice(0, 16));
           const msgBuf = protobufs.WhisperMessage.encode(msg).finish();
           const macInput = Buffer.alloc(msgBuf.byteLength + 33 * 2 + 1);
           macInput.set(ourIdentityKey.pubKey);
           macInput.set(session.indexInfo.remoteIdentityKey, 33);
           macInput[33 * 2] = this._encodeTupleByte(VERSION, VERSION);
           macInput.set(msgBuf, 33 * 2 + 1);
-          const mac = crypto.calculateMAC(keys[1], macInput);
+          const mac = crypto2.calculateMAC(keys[1], macInput);
           const result = Buffer.alloc(msgBuf.byteLength + 9);
           result[0] = this._encodeTupleByte(VERSION, VERSION);
           result.set(msgBuf, 1);
@@ -6895,7 +6895,7 @@ var require_session_cipher = __commonJS({
         }
         const messageKey = chain.messageKeys[message.counter];
         delete chain.messageKeys[message.counter];
-        const keys = crypto.deriveSecrets(
+        const keys = crypto2.deriveSecrets(
           messageKey,
           Buffer.alloc(32),
           Buffer.from("WhisperMessageKeys")
@@ -6906,8 +6906,8 @@ var require_session_cipher = __commonJS({
         macInput.set(ourIdentityKey.pubKey, 33);
         macInput[33 * 2] = this._encodeTupleByte(VERSION, VERSION);
         macInput.set(messageProto, 33 * 2 + 1);
-        crypto.verifyMAC(macInput, keys[1], messageBuffer.slice(-8), 8);
-        const plaintext = crypto.decrypt(keys[0], message.ciphertext, keys[2].slice(0, 16));
+        crypto2.verifyMAC(macInput, keys[1], messageBuffer.slice(-8), 8);
+        const plaintext = crypto2.decrypt(keys[0], message.ciphertext, keys[2].slice(0, 16));
         delete session.pendingPreKey;
         return plaintext;
       }
@@ -6922,8 +6922,8 @@ var require_session_cipher = __commonJS({
           throw new errors2.SessionError("Chain closed");
         }
         const key = chain.chainKey.key;
-        chain.messageKeys[chain.chainKey.counter + 1] = crypto.calculateMAC(key, Buffer.from([1]));
-        chain.chainKey.key = crypto.calculateMAC(key, Buffer.from([2]));
+        chain.messageKeys[chain.chainKey.counter + 1] = crypto2.calculateMAC(key, Buffer.from([1]));
+        chain.chainKey.key = crypto2.calculateMAC(key, Buffer.from([2]));
         chain.chainKey.counter += 1;
         return this.fillMessageKeys(chain, counter);
       }
@@ -6950,7 +6950,7 @@ var require_session_cipher = __commonJS({
       calculateRatchet(session, remoteKey, sending) {
         let ratchet = session.currentRatchet;
         const sharedSecret = curve2.calculateAgreement(remoteKey, ratchet.ephemeralKeyPair.privKey);
-        const masterKey = crypto.deriveSecrets(
+        const masterKey = crypto2.deriveSecrets(
           sharedSecret,
           ratchet.rootKey,
           Buffer.from("WhisperRatchet"),
@@ -144672,6 +144672,22 @@ var import_qrcode = __toESM(require_browser3());
 // src/inbound-queue.ts
 init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
 init_performance2();
+function inboundText(message) {
+  const content = normalizeMessageContent(message.message);
+  return content?.conversation ?? content?.extendedTextMessage?.text ?? content?.imageMessage?.caption ?? content?.documentMessage?.caption ?? "";
+}
+__name(inboundText, "inboundText");
+function parsePowerAction(text) {
+  switch (text.trim().toLowerCase()) {
+    case "/wake":
+      return "wake";
+    case "/sleep":
+      return "sleep";
+    default:
+      return null;
+  }
+}
+__name(parsePowerAction, "parsePowerAction");
 var InboundQueue = class {
   constructor(storage, config2) {
     this.storage = storage;
@@ -144724,9 +144740,8 @@ var InboundQueue = class {
         if (!id || !fromMe || sentIds.has(id) || !chat || chat !== account && chat !== lid) continue;
         const ts = toNumber(message.messageTimestamp);
         if (!Number.isSafeInteger(ts) || ts < since) continue;
-        const content = normalizeMessageContent(message.message);
-        const text = content?.conversation ?? content?.extendedTextMessage?.text ?? content?.imageMessage?.caption ?? content?.documentMessage?.caption;
-        if (!text) continue;
+        const text = inboundText(message);
+        if (!text || parsePowerAction(text)) continue;
         const result = this.storage.sql.exec(
           `INSERT INTO inbound_message (account, wa_message_id, chat_jid, text, message_ts, event_type)
            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (account, wa_message_id) DO NOTHING RETURNING seq`,
@@ -144823,8 +144838,8 @@ var InboundQueue = class {
 
 // src/index.ts
 function authorized(url, req, env2) {
-  if (url.searchParams.get("s") === env2.BEARER_TOKEN) return true;
-  return req.headers.get("authorization") === `Bearer ${env2.BEARER_TOKEN}`;
+  const bearer = env2.BEARER_TOKEN;
+  return Boolean(bearer) && (url.searchParams.get("s") === bearer || req.headers.get("authorization") === `Bearer ${bearer}`);
 }
 __name(authorized, "authorized");
 function json(data, status = 200) {
@@ -144832,6 +144847,45 @@ function json(data, status = 200) {
   return Response.json(data, { status: code });
 }
 __name(json, "json");
+var WAKE_RETRY_MS = 1e4;
+var WAKE_DEADLINE_MS = 12e4;
+var POWER_COMMAND_RETENTION_MS = 6e5;
+var POWER_TIMEOUT_MS = 15e3;
+async function edgePower(env2, action, requestId) {
+  const url = env2.WA_POWER_URL;
+  const linkId = env2.LINK_ID;
+  if (!url || !linkId) {
+    return { status: 501, body: { ok: false, action, error: "power_not_configured" } };
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), POWER_TIMEOUT_MS);
+  try {
+    const response = await fetch(url, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${env2.BEARER_TOKEN}`,
+        "content-type": "application/json",
+        "x-power-request-id": requestId
+      },
+      body: JSON.stringify({ action, link_id: linkId }),
+      signal: controller.signal
+    });
+    const edge = await response.json();
+    return {
+      status: response.status,
+      body: { ok: response.ok, action, edge },
+      edgeRequestId: response.headers.get("sb-request-id")
+    };
+  } catch {
+    return {
+      status: 502,
+      body: { ok: false, action, error: controller.signal.aborted ? "edge_timeout" : "edge_unavailable" }
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+__name(edgePower, "edgePower");
 function agentError(status, code, message, details, headers) {
   return Response.json(
     {
@@ -144907,6 +144961,8 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   linkSecret = "";
   boundAt = 0;
   bindCursor = null;
+  wakePendingUntil = 0;
+  powerWork = Promise.resolve();
   welcomePending = false;
   bindLoaded = false;
   welcomeSending = false;
@@ -144918,6 +144974,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         Buffer: typeof Buffer !== "undefined",
         WebAssembly: typeof WebAssembly !== "undefined"
       },
+      commands: ["/wake", "/sleep"],
       ts: (/* @__PURE__ */ new Date()).toISOString()
     });
   }
@@ -144969,6 +145026,162 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   async bindGrace() {
     await this.loadBind();
     return this.boundAt > 0 && Date.now() - this.boundAt < BIND_NOTICE_GRACE_MS && this.lastPollAt < this.boundAt;
+  }
+  /** Recognize /wake and /sleep sent from the owner's self-chat. */
+  powerCommand(me, message, type) {
+    if (type !== "notify" && type !== "append") return null;
+    const ts = toNumber(message.messageTimestamp);
+    const age = Date.now() / 1e3 - ts;
+    if (!Number.isSafeInteger(ts) || age > 300 || age < -60) return null;
+    const { id, fromMe, remoteJid } = message.key;
+    if (!id || !fromMe || this.sentIds.has(id)) return null;
+    const chat = jidNormalizedUser(remoteJid ?? void 0);
+    const account = jidNormalizedUser(me.id);
+    const lid = jidNormalizedUser(me.lid);
+    if (!chat || chat !== account && chat !== lid) return null;
+    return parsePowerAction(inboundText(message));
+  }
+  serializePower(work) {
+    const next = this.powerWork.then(work);
+    this.powerWork = next.catch(() => {
+    });
+    return next;
+  }
+  async sendPowerReply(command, phase, text) {
+    const sent = await this.sendText(text, void 0, 8e3).catch(() => null);
+    console.log(JSON.stringify({
+      event: "power_reply",
+      requestId: command.requestId,
+      action: command.action,
+      phase,
+      sent: sent?.ok === true,
+      replyStatus: sent && !sent.ok ? sent.status : void 0
+    }));
+  }
+  async applyPower(action, requestId, attempt) {
+    const startedAt = Date.now();
+    const result = await edgePower(this.env, action, requestId);
+    console.log(JSON.stringify({
+      event: "power_attempt",
+      requestId,
+      action,
+      attempt,
+      edgeRequestId: result.edgeRequestId,
+      elapsedMs: Date.now() - startedAt,
+      status: result.status,
+      error: result.body.edge?.error ?? result.body.error,
+      state: result.body.edge?.state
+    }));
+    if (result.body.ok) {
+      this.wakePendingUntil = action === "wake" && result.body.edge?.state !== "available" ? Date.now() + WAKE_DEADLINE_MS : 0;
+    }
+    return result;
+  }
+  powerReply(action, result) {
+    const { edge, error } = result.body;
+    if (result.body.ok) {
+      if (action === "wake") {
+        return edge?.state === "available" ? "Workspace is already awake." : "Waking the workspace.";
+      }
+      return edge?.state === "stopped" ? "Workspace is already asleep." : "Putting the workspace to sleep.";
+    }
+    switch (edge?.error ?? error) {
+      case "wake_throttled":
+        return "A wake was requested recently. Try /wake again shortly.";
+      case "github_not_connected":
+      case "token_revoked":
+        return "Connect GitHub in the dashboard, then try again.";
+      case "billing_or_permission":
+        return "GitHub denied the request. Check Codespaces access and billing.";
+      case "codespace_deleted":
+        return "GitHub couldn't find this Codespace.";
+      case "github_start_conflict":
+        return "GitHub couldn't start the Codespace yet. Try /wake again shortly.";
+      case "power_not_configured":
+        return "Power commands aren't configured for this relay.";
+      case "edge_timeout":
+      case "edge_unavailable":
+        return "Couldn't confirm the power request. Check the dashboard before retrying.";
+      default:
+        return `Couldn't ${action} the workspace. Try again shortly.`;
+    }
+  }
+  async runChatPowerCommand(messageId, command) {
+    const sql = this.ctx.storage.sql;
+    sql.exec(`CREATE TABLE IF NOT EXISTS power_command (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL)`);
+    sql.exec("DELETE FROM power_command WHERE expires_at <= ?", Date.now());
+    const inserted = sql.exec(
+      "INSERT OR IGNORE INTO power_command VALUES (?, ?) RETURNING id",
+      messageId,
+      command.receivedAt + POWER_COMMAND_RETENTION_MS
+    ).toArray();
+    if (!inserted.length) return;
+    console.log(JSON.stringify({ event: "power_received", ...command }));
+    if (command.action === "sleep") {
+      await this.cancelPendingWake();
+      const result = await this.applyPower("sleep", command.requestId, 1);
+      await this.sendPowerReply(command, "result", this.powerReply("sleep", result));
+      return;
+    }
+    if (await this.ctx.storage.get("pendingWake")) {
+      await this.sendPowerReply(command, "coalesced", "A wake request is already pending.");
+      return;
+    }
+    await this.armAt(Date.now() + WAKE_RETRY_MS);
+    await this.ctx.storage.put("pendingWake", {
+      ...command,
+      nextAt: Date.now(),
+      attempts: 0,
+      inFlight: false
+    });
+    await this.sendPowerReply(command, "received", "Wake requested. Checking the workspace.");
+    await this.retryPendingWake();
+  }
+  async cancelPendingWake() {
+    const pending = await this.ctx.storage.get("pendingWake");
+    if (!pending) return;
+    await this.ctx.storage.delete("pendingWake");
+    console.log(JSON.stringify({ event: "power_cancelled", requestId: pending.requestId, action: "wake" }));
+  }
+  async retryPendingWake() {
+    const pending = await this.ctx.storage.get("pendingWake");
+    if (!pending || pending.nextAt > Date.now()) return;
+    const deadline = pending.receivedAt + WAKE_DEADLINE_MS;
+    if (pending.inFlight || Date.now() >= deadline) {
+      await this.ctx.storage.delete("pendingWake");
+      await this.sendPowerReply(
+        pending,
+        pending.inFlight ? "unconfirmed" : "expired",
+        pending.inFlight ? "Couldn't confirm the wake request. Check the dashboard before retrying." : "The workspace didn't finish stopping in time. Try /wake again."
+      );
+      return;
+    }
+    const attempts = pending.attempts + 1;
+    const recoveryAt = Date.now() + POWER_TIMEOUT_MS + 1e3;
+    await this.armAt(recoveryAt);
+    await this.ctx.storage.put("pendingWake", {
+      ...pending,
+      attempts,
+      inFlight: true,
+      nextAt: recoveryAt
+    });
+    const result = await this.applyPower("wake", pending.requestId, attempts);
+    if (result.status === 409 && result.body.edge?.error === "invalid_state" && result.body.edge.state === "stopping") {
+      const nextAt = Math.min(Date.now() + WAKE_RETRY_MS, deadline);
+      await this.armAt(nextAt);
+      await this.ctx.storage.put("pendingWake", {
+        ...pending,
+        attempts,
+        inFlight: false,
+        nextAt
+      });
+      return;
+    }
+    await this.ctx.storage.delete("pendingWake");
+    await this.sendPowerReply(pending, "result", this.powerReply("wake", result));
+  }
+  async powerNoticeSuppressed() {
+    return Date.now() < this.wakePendingUntil || Boolean(await this.ctx.storage.get("pendingWake"));
   }
   // ---------- persistence (DO SQLite) ----------
   async loadCreds() {
@@ -145098,6 +145311,9 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         void this.saveCreds();
         this.lastQr = null;
         this.ctx.waitUntil(this.sendWelcome());
+      } else if (connection === "close" && this.sock === sock) {
+        this.ctx.waitUntil(this.armNoticeLoop().catch(() => {
+        }));
       }
       this.log("connection.update", { connection, qrPresent: qr !== void 0 });
     });
@@ -145107,9 +145323,29 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     sock.ev.on("messages.upsert", ({ messages, type }) => {
       if (this.sock !== sock) return;
       if (sock.user) {
-        this.ctx.waitUntil(this.inbound.record(sock.user, type, messages, this.sentIds).then((inserted) => {
-          if (inserted) this.scheduleNotice();
-        }).catch((error) => this.log("inbox.error", String(error))));
+        const rest = [];
+        const receivedAt = Date.now();
+        for (const m2 of messages) {
+          const action = this.powerCommand(sock.user, m2, type);
+          if (!action || !m2.key.id) {
+            rest.push(m2);
+            continue;
+          }
+          const messageId = m2.key.id;
+          const command = {
+            action,
+            requestId: crypto.randomUUID(),
+            eventType: type,
+            sentAt: toNumber(m2.messageTimestamp) * 1e3,
+            receivedAt
+          };
+          this.ctx.waitUntil(this.serializePower(() => this.runChatPowerCommand(messageId, command)));
+        }
+        if (rest.length) {
+          this.ctx.waitUntil(this.inbound.record(sock.user, type, rest, this.sentIds).then((inserted) => {
+            if (inserted) this.scheduleNotice();
+          }).catch((error) => this.log("inbox.error", String(error))));
+        }
       }
       for (const m2 of messages) {
         const id = m2.key?.id ?? "";
@@ -145160,6 +145396,9 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     this.ctx.waitUntil(this.inbound.schedule().catch((error) => this.log("ingest.error", String(error))));
   }
   async alarm() {
+    await this.serializePower(() => this.retryPendingWake()).catch(
+      () => console.error(JSON.stringify({ event: "power_retry_failed" }))
+    );
     try {
       await this.inbound.flush();
     } catch (error) {
@@ -145192,6 +145431,10 @@ var WhatsSession = class _WhatsSession extends DurableObject {
    */
   async noticeDown() {
     const rows = this.inbound.unnotified(50);
+    if (await this.powerNoticeSuppressed()) {
+      this.log("notice.skip", { why: "power-pending", rows: rows.length });
+      return;
+    }
     if (await this.bindGrace()) {
       this.log("notice.skip", { why: "bind-grace", rows: rows.length });
       return;
@@ -145202,8 +145445,9 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       return;
     }
     const n = rows.length;
-    const body = `I can't reach your OpenCode workspace right now.
-Check it in the dashboard, then resend your message${n > 1 ? "s" : ""}.`;
+    const body = `\u{1F4F1} Your workspace isn't running.
+Send /wake here to start it, then resend your message${n > 1 ? "s" : ""} \u2014 I only see new ones.`;
+    if (await this.powerNoticeSuppressed()) return;
     const sent = await this.sendText(body, void 0, 8e3);
     if (!sent.ok) {
       this.log("notice.failed", { error: sent.error });
@@ -145236,8 +145480,11 @@ Check it in the dashboard, then resend your message${n > 1 ? "s" : ""}.`;
    * needed. Stops itself once the relay is unpaired.
    */
   async armNoticeLoop() {
+    const pending = await this.ctx.storage.get("pendingWake");
+    if (pending) await this.armAt(pending.nextAt);
     if (!(this.userId ?? await this.ctx.storage.get("user"))) return;
-    await this.armAt(Date.now() + _WhatsSession.NOTICE_LISTEN_MS);
+    const active = this.pollInFlight || Date.now() - this.lastPollAt < 8e3;
+    await this.armAt(Date.now() + (active ? _WhatsSession.NOTICE_LISTEN_MS : 3e4));
   }
   log(ev, data) {
     this.events.push({ t: Date.now(), ev, data: safe(data) });
@@ -145379,6 +145626,7 @@ This page refreshes every 15 s for a fresh QR.</p>
   async agentUpdates(limit, timeoutSec, offset) {
     this.lastPollAt = Date.now();
     await this.ensureSocket();
+    this.wakePendingUntil = 0;
     this.pollInFlight = true;
     try {
       return await this.updatesLoop(limit, timeoutSec, offset);
@@ -145516,6 +145764,9 @@ This page refreshes every 15 s for a fresh QR.</p>
     await new Promise((resolve) => setTimeout(resolve, 6e3));
     const rows = this.inbound.unnotified(50);
     if (!rows.length) return json({ ok: true, connection: "open", fresh: true, unnotified: 0 });
+    if (await this.powerNoticeSuppressed()) {
+      return json({ ok: true, connection: "open", fresh: true, powerPending: true, unnotified: rows.length });
+    }
     if (await this.bindGrace()) {
       return json({ ok: true, connection: "open", fresh: true, grace: true, unnotified: rows.length });
     }
@@ -145531,8 +145782,11 @@ This page refreshes every 15 s for a fresh QR.</p>
       return json({ ok: true, connection: "open", fresh: true, unnotified: rows.length });
     }
     const n = rows.length;
-    const body = `I can't reach your OpenCode workspace right now.
-Check it in the dashboard, then resend your message${n > 1 ? "s" : ""}.`;
+    const body = `\u{1F4F1} Your workspace isn't running.
+Send /wake here to start it, then resend your message${n > 1 ? "s" : ""} \u2014 I only see new ones.`;
+    if (await this.powerNoticeSuppressed()) {
+      return json({ ok: true, connection: "open", fresh: true, powerPending: true, unnotified: rows.length });
+    }
     const sent = await this.sendText(body, void 0, 5e3);
     if (!sent.ok) {
       this.log("catchup.notice_failed", { error: sent.error });
@@ -145609,6 +145863,14 @@ Check it in the dashboard, then resend your message${n > 1 ? "s" : ""}.`;
       messages: this.messages.filter((m2) => m2.seq >= after)
     });
   }
+  /** POST /wake | /sleep — ask Edge to start/stop the bound Codespace. */
+  async power(action) {
+    return this.serializePower(async () => {
+      if (action === "sleep") await this.cancelPendingWake();
+      const result = await this.applyPower(action, crypto.randomUUID(), 1);
+      return json(result.body, result.status);
+    });
+  }
   async idle() {
     if (this.sock) {
       try {
@@ -145618,9 +145880,14 @@ Check it in the dashboard, then resend your message${n > 1 ? "s" : ""}.`;
       this.sock = null;
     }
     this.connection = "closed";
+    await this.armNoticeLoop().catch(() => {
+    });
     return json({ ok: true, connection: this.connection, note: "socket closed; creds persisted" });
   }
   async reset() {
+    return this.serializePower(() => this.resetSession());
+  }
+  async resetSession() {
     try {
       await this.sock?.logout();
     } catch {
@@ -145636,6 +145903,7 @@ Check it in the dashboard, then resend your message${n > 1 ? "s" : ""}.`;
     this.bindCursor = null;
     this.welcomePending = false;
     this.bindLoaded = false;
+    this.wakePendingUntil = 0;
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     this.inbound = new InboundQueue(this.ctx.storage, this.env);
@@ -145685,6 +145953,18 @@ var index_default = {
           return stub.idle();
         case "/reset":
           return stub.reset();
+        case "/wake":
+        case "/sleep": {
+          if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
+          const action = url.pathname === "/wake" ? "wake" : "sleep";
+          try {
+            return await stub.power(action);
+          } catch (error) {
+            if (!/does not implement the method/i.test(String(error))) throw error;
+            const result = await edgePower(env2, action, crypto.randomUUID());
+            return json(result.body, result.status);
+          }
+        }
         case "/agent/v1/updates": {
           const offsetRaw = url.searchParams.get("offset");
           if (offsetRaw !== null && offsetRaw !== "" && !/^-?\d+$/.test(offsetRaw)) {
@@ -145712,7 +145992,7 @@ var index_default = {
         case "/catchup":
           return stub.catchup();
         default:
-          return json({ ok: false, routes: ["/health", "/pair", "/link", "/paircode", "/status", "/send", "/respond", "/autoreply", "/messages", "/idle", "/reset", "/catchup", "/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind"] }, 404);
+          return json({ ok: false, routes: ["/health", "/pair", "/link", "/paircode", "/status", "/send", "/respond", "/autoreply", "/messages", "/idle", "/reset", "/wake", "/sleep", "/catchup", "/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind"] }, 404);
       }
     } catch (e) {
       return json(
