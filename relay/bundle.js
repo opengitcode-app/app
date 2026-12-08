@@ -144942,6 +144942,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     this.bindCursor = cursor;
     this.welcomePending = true;
     await this.ctx.storage.put({ boundAt: now, bindCursor: cursor, welcomePending: true });
+    await this.armAt(now + 1e3);
     this.log("bind", { cursor });
     if (this.connection === "open") this.ctx.waitUntil(this.sendWelcome());
     return json({ ok: true, boundAt: now, bindCursor: cursor, connection: this.connection });
@@ -145201,8 +145202,8 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       return;
     }
     const n = rows.length;
-    const body = `\u{1F4F1} Your workspace isn't running, so I can't respond right now.
-Start it from the dashboard, then resend your message${n > 1 ? "s" : ""} \u2014 I only see new ones.`;
+    const body = `I can't reach your OpenCode workspace right now.
+Check it in the dashboard, then resend your message${n > 1 ? "s" : ""}.`;
     const sent = await this.sendText(body, void 0, 8e3);
     if (!sent.ok) {
       this.log("notice.failed", { error: sent.error });
@@ -145530,8 +145531,8 @@ This page refreshes every 15 s for a fresh QR.</p>
       return json({ ok: true, connection: "open", fresh: true, unnotified: rows.length });
     }
     const n = rows.length;
-    const body = `\u{1F4F1} Your workspace isn't running, so I can't respond right now.
-Start it from the dashboard, then resend your message${n > 1 ? "s" : ""} \u2014 I only see new ones.`;
+    const body = `I can't reach your OpenCode workspace right now.
+Check it in the dashboard, then resend your message${n > 1 ? "s" : ""}.`;
     const sent = await this.sendText(body, void 0, 5e3);
     if (!sent.ok) {
       this.log("catchup.notice_failed", { error: sent.error });
