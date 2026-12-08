@@ -144847,6 +144847,7 @@ function json(data, status = 200) {
   return Response.json(data, { status: code });
 }
 __name(json, "json");
+var BIND_OPERATION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 var WAKE_RETRY_MS = 1e4;
 var WAKE_DEADLINE_MS = 12e4;
 var POWER_COMMAND_RETENTION_MS = 6e5;
@@ -144940,7 +144941,7 @@ function safe(v, depth = 0) {
 }
 __name(safe, "safe");
 var REPLY_TEXT = "DO reply - self-chat delivery test";
-var WELCOME_MESSAGE = "OpenCode is linked. Message me here to ask about your code, debug errors, or make changes.";
+var welcomeMessage = /* @__PURE__ */ __name((workspaceName) => `OpenCode is linked${workspaceName ? ` to ${workspaceName}` : ""}. Message me here to ask about your code, debug errors, or make changes.`, "welcomeMessage");
 var BIND_NOTICE_GRACE_MS = 12e4;
 var BIND_CURSOR_GRACE_MS = 3e5;
 var WhatsSession = class _WhatsSession extends DurableObject {
@@ -144964,6 +144965,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   wakePendingUntil = 0;
   powerWork = Promise.resolve();
   welcomePending = false;
+  welcomeName = "";
   bindLoaded = false;
   welcomeSending = false;
   async health() {
@@ -144984,6 +144986,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     this.boundAt = await this.ctx.storage.get("boundAt") ?? 0;
     this.bindCursor = await this.ctx.storage.get("bindCursor") ?? null;
     this.welcomePending = await this.ctx.storage.get("welcomePending") === true;
+    this.welcomeName = await this.ctx.storage.get("welcomeName") ?? "";
     this.bindLoaded = true;
   }
   /**
@@ -144991,18 +144994,37 @@ var WhatsSession = class _WhatsSession extends DurableObject {
    * sent it while the rotation was still bringing the socket down) and remembers
    * the feed cursor, so messages sent during the workspace restart are delivered.
    */
-  async bind() {
-    await this.loadBind();
+  async bind(operationId, workspaceName) {
+    return this.serializePower(async () => {
+      await this.loadBind();
+      const previous = await this.ctx.storage.get("bindOperationId");
+      if (operationId && previous === operationId) {
+        return json({ ok: true, operation_id: operationId });
+      }
+      await this.cancelPendingWake();
+      this.wakePendingUntil = 0;
+      this.agentPollGen++;
+      return this.prepareBind(operationId, workspaceName);
+    });
+  }
+  async prepareBind(operationId, workspaceName) {
     const now = Date.now();
     const cursor = this.inbound.maxSeq();
     this.boundAt = now;
     this.bindCursor = cursor;
     this.welcomePending = true;
-    await this.ctx.storage.put({ boundAt: now, bindCursor: cursor, welcomePending: true });
+    this.welcomeName = workspaceName ?? "";
     await this.armAt(now + 1e3);
+    await this.ctx.storage.put({
+      boundAt: now,
+      bindCursor: cursor,
+      welcomePending: true,
+      bindOperationId: operationId ?? null,
+      welcomeName: this.welcomeName
+    });
     this.log("bind", { cursor });
     if (this.connection === "open") this.ctx.waitUntil(this.sendWelcome());
-    return json({ ok: true, boundAt: now, bindCursor: cursor, connection: this.connection });
+    return json({ ok: true, operation_id: operationId, boundAt: now, bindCursor: cursor, connection: this.connection });
   }
   /** Sends the one welcome per bind; retried on reconnect/alarm while pending. */
   async sendWelcome() {
@@ -145010,7 +145032,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     if (!this.welcomePending || this.welcomeSending) return;
     this.welcomeSending = true;
     try {
-      const sent = await this.sendText(WELCOME_MESSAGE, void 0, 0);
+      const sent = await this.sendText(welcomeMessage(this.welcomeName), void 0, 0);
       if (!sent.ok) {
         this.log("welcome.failed", { error: sent.error });
         return;
@@ -145649,6 +145671,9 @@ This page refreshes every 15 s for a fresh QR.</p>
       await new Promise((resolve) => setTimeout(resolve, 500));
       rows = this.inbound.after(cursor, cap);
     }
+    if (poll !== this.agentPollGen) {
+      return agentError(409, 1752041, "A newer poll replaced this one", "Run one poll at a time for each agent");
+    }
     if (!rows.length) return new Response(null, { status: 204 });
     if (bindActive) {
       this.bindCursor = null;
@@ -145902,6 +145927,7 @@ Send /wake here to start it, then resend your message${n > 1 ? "s" : ""} \u2014 
     this.boundAt = 0;
     this.bindCursor = null;
     this.welcomePending = false;
+    this.welcomeName = "";
     this.bindLoaded = false;
     this.wakePendingUntil = 0;
     await this.ctx.storage.deleteAlarm();
@@ -145986,9 +146012,20 @@ var index_default = {
             return agentError(400, 131009, "Missing or malformed required fields", "POST /agent/v1/statuses requires a JSON body");
           }
           return stub.agentStatus(await req.json().catch(() => null));
-        case "/agent/v1/bind":
+        case "/agent/v1/bind": {
           if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
-          return stub.bind();
+          const body = await req.json().catch(() => null);
+          const operationId = body?.operation_id;
+          if (operationId !== void 0 && (typeof operationId !== "string" || !BIND_OPERATION_ID.test(operationId))) {
+            return json({ ok: false, error: "invalid operation_id" }, 400);
+          }
+          const rawName = body?.workspace_name;
+          if (rawName !== void 0 && (typeof rawName !== "string" || rawName.trim().length > 80)) {
+            return json({ ok: false, error: "invalid workspace_name" }, 400);
+          }
+          const workspaceName = rawName?.replace(/[\r\n]+/g, " ").trim() || void 0;
+          return stub.bind(operationId, workspaceName);
+        }
         case "/catchup":
           return stub.catchup();
         default:
