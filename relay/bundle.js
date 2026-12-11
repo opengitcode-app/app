@@ -145032,8 +145032,8 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     await this.loadBind();
     return this.boundAt > 0 && Date.now() - this.boundAt < BIND_NOTICE_GRACE_MS && this.lastPollAt < this.boundAt;
   }
-  /** Recognize /wake and /sleep sent from the owner's self-chat. */
-  powerCommand(me, message, type) {
+  /** Recognize /wake and /sleep from the owner's self-chat or the agent group. */
+  powerCommand(me, agentChatJid, message, type) {
     if (type !== "notify" && type !== "append") return null;
     const ts = toNumber(message.messageTimestamp);
     const age = Date.now() / 1e3 - ts;
@@ -145043,7 +145043,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     const chat = jidNormalizedUser(remoteJid ?? void 0);
     const account = jidNormalizedUser(me.id);
     const lid = jidNormalizedUser(me.lid);
-    if (!chat || chat !== account && chat !== lid) return null;
+    if (!chat || chat !== account && chat !== lid && chat !== agentChatJid) return null;
     return parsePowerAction(inboundText(message));
   }
   serializePower(work) {
@@ -145053,7 +145053,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     return next;
   }
   async sendPowerReply(command, phase, text) {
-    const sent = await this.sendText(text, void 0, 8e3).catch(() => null);
+    const sent = await this.sendText(text, command.replyJid, 8e3).catch(() => null);
     console.log(JSON.stringify({
       event: "power_reply",
       requestId: command.requestId,
@@ -145327,13 +145327,14 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     sock.ev.on("creds.update", () => {
       void this.saveCreds();
     });
-    sock.ev.on("messages.upsert", ({ messages, type }) => {
+    sock.ev.on("messages.upsert", async ({ messages, type }) => {
       if (this.sock !== sock) return;
       if (sock.user) {
         const rest = [];
         const receivedAt = Date.now();
+        const agentChatJid = await this.ctx.storage.get("agentChatJid");
         for (const m2 of messages) {
-          const action = this.powerCommand(sock.user, m2, type);
+          const action = this.powerCommand(sock.user, agentChatJid ?? null, m2, type);
           if (!action || !m2.key.id) {
             rest.push(m2);
             continue;
@@ -145344,7 +145345,8 @@ var WhatsSession = class _WhatsSession extends DurableObject {
             requestId: crypto.randomUUID(),
             eventType: type,
             sentAt: toNumber(m2.messageTimestamp) * 1e3,
-            receivedAt
+            receivedAt,
+            replyJid: jidNormalizedUser(m2.key.remoteJid ?? void 0) || void 0
           };
           this.ctx.waitUntil(this.serializePower(() => this.runChatPowerCommand(messageId, command)));
         }
