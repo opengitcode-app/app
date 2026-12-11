@@ -144811,6 +144811,10 @@ function withAgentMark(text) {
   return text.startsWith("`") ? "`\u2728 " + text.slice(1) : "\u2728 " + text;
 }
 __name(withAgentMark, "withAgentMark");
+function shortRepo(name) {
+  return name.split("/").pop()?.trim() || "";
+}
+__name(shortRepo, "shortRepo");
 var TYPING_PLACEHOLDER_TTL_MS = 6e5;
 var WAKE_RETRY_MS = 1e4;
 var WAKE_DEADLINE_MS = 12e4;
@@ -145799,7 +145803,7 @@ Prompts sent there reach the agent; this chat stays for /wake, /sleep and notice
   /** POST /group-create { name? } — create (or reuse) the dedicated agent chat. */
   async groupCreate(body) {
     await this.loadBind();
-    const name = typeof body?.name === "string" ? body.name.trim().slice(0, 120) : "";
+    const name = typeof body?.name === "string" ? shortRepo(body.name.trim()).slice(0, 120) : "";
     if (name && !await this.ctx.storage.get("agentChatJid")) {
       this.agentChatName = name;
       await this.ctx.storage.put("agentChatName", name);
@@ -146269,7 +146273,7 @@ var index_default = {
           if (rawRepo !== void 0 && (typeof rawRepo !== "string" || rawRepo.trim().length > 120)) {
             return json({ ok: false, error: "invalid repo_full_name" }, 400);
           }
-          const repoName = typeof rawRepo === "string" ? rawRepo.replace(/[\r\n]+/g, " ").trim() || void 0 : void 0;
+          const repoName = typeof rawRepo === "string" ? shortRepo(rawRepo.replace(/[\r\n]+/g, " ").trim()) || void 0 : void 0;
           return stub.bind(operationId, workspaceName, repoName);
         }
         case "/group-create":
