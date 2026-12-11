@@ -144737,8 +144737,10 @@ var InboundQueue = class {
         const { id, fromMe, remoteJid } = message.key;
         const chat = jidNormalizedUser(remoteJid ?? void 0);
         if (!id || sentIds.has(id) || !chat) continue;
-        if (chat.endsWith("@g.us")) {
+        if (agentChat) {
           if (chat !== agentChat) continue;
+        } else if (chat.endsWith("@g.us")) {
+          continue;
         } else if (!fromMe || chat !== account && chat !== lid) continue;
         const ts = toNumber(message.messageTimestamp);
         if (!Number.isSafeInteger(ts) || ts < since) continue;
@@ -144808,6 +144810,8 @@ var BIND_OPERATION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 var TYPING_PLACEHOLDER_TEXT = "\u2728 Working\u2026";
 function withAgentMark(text) {
   if (text.includes("\u2728")) return text;
+  const first = [...text][0] ?? "";
+  if (first !== "`" && /[\u{2190}-\u{2BFF}\u{1F000}-\u{1FAFF}]/u.test(first)) return text;
   return text.startsWith("`") ? "`\u2728 " + text.slice(1) : "\u2728 " + text;
 }
 __name(withAgentMark, "withAgentMark");
@@ -145053,7 +145057,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     return next;
   }
   async sendPowerReply(command, phase, text) {
-    const sent = await this.sendText(text, command.replyJid, 8e3).catch(() => null);
+    const sent = await this.sendText(withAgentMark(text), command.replyJid, 8e3).catch(() => null);
     console.log(JSON.stringify({
       event: "power_reply",
       requestId: command.requestId,
@@ -145450,7 +145454,8 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     const body = `\u{1F4F1} Your workspace isn't running.
 Send /wake here to start it, then resend your message${n > 1 ? "s" : ""} \u2014 I only see new ones.`;
     if (await this.powerNoticeSuppressed()) return;
-    const sent = await this.sendText(body, void 0, 8e3);
+    const to = await this.ctx.storage.get("agentChatJid") ?? void 0;
+    const sent = await this.sendText(body, to, 8e3);
     if (!sent.ok) {
       this.log("notice.failed", { error: sent.error });
       return;
@@ -145791,7 +145796,7 @@ This page refreshes every 15 s for a fresh QR.</p>
       }
       const name = this.agentChatName || "your agent chat";
       const text = `Open your agent chat "${name}": https://chat.whatsapp.com/${code}
-Prompts sent there reach the agent; this chat stays for /wake, /sleep and notices.`;
+Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watches.`;
       const sent = await this.sendText(text, void 0, 0);
       console.log(JSON.stringify({
         event: sent.ok ? "agent_chat.invite_sent" : "agent_chat.invite_failed",
@@ -145976,11 +145981,11 @@ Prompts sent there reach the agent; this chat stays for /wake, /sleep and notice
         console.log(JSON.stringify({ event: "wa_progress", action: "no_placeholder" }));
       }
       if (matching?.key.id) {
-        let edit = await this.sendText(text, matching.jid, 0, matching.key);
+        let edit = await this.sendText(withAgentMark(text), matching.jid, 0, matching.key);
         if (!edit.ok) {
           console.log(JSON.stringify({ event: "wa_progress", action: "edit_failed", status: edit.status }));
           await new Promise((resolve) => setTimeout(resolve, 250));
-          edit = await this.sendText(text, matching.jid, 0, matching.key);
+          edit = await this.sendText(withAgentMark(text), matching.jid, 0, matching.key);
         }
         if (edit.ok) {
           await this.ctx.storage.delete("typingPlaceholder").catch(() => void 0);
@@ -145988,7 +145993,11 @@ Prompts sent there reach the agent; this chat stays for /wake, /sleep and notice
           return { ...edit, id: matching.key.id };
         }
       }
-      const sent = await this.sendText(text, matching?.jid ?? groupChat);
+      const agentChatJid = await this.ctx.storage.get("agentChatJid");
+      const sent = await this.sendText(
+        withAgentMark(text),
+        matching?.jid ?? agentChatJid ?? groupChat
+      );
       if (sent.ok && matching) {
         await this.removeTypingPlaceholder(matching).catch(() => this.log("typing.cleanup_failed", {}));
       }
@@ -146051,7 +146060,8 @@ Send /wake here to start it, then resend your message${n > 1 ? "s" : ""} \u2014 
     if (await this.powerNoticeSuppressed()) {
       return json({ ok: true, connection: "open", fresh: true, powerPending: true, unnotified: rows.length });
     }
-    const sent = await this.sendText(body, void 0, 5e3);
+    const to = await this.ctx.storage.get("agentChatJid") ?? void 0;
+    const sent = await this.sendText(body, to, 5e3);
     if (!sent.ok) {
       this.log("catchup.notice_failed", { error: sent.error });
       return json({ ok: false, error: "notice send failed", connection: "open" }, 503);
