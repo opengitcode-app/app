@@ -144677,17 +144677,26 @@ function inboundText(message) {
   return content?.conversation ?? content?.extendedTextMessage?.text ?? content?.imageMessage?.caption ?? content?.documentMessage?.caption ?? "";
 }
 __name(inboundText, "inboundText");
-function parsePowerAction(text) {
+function parseChatCommand(text) {
   switch (text.trim().toLowerCase()) {
     case "/wake":
-      return "wake";
+      return { action: "wake" };
     case "/sleep":
-      return "sleep";
+      return { action: "sleep" };
+    case "/autowake":
+    case "/auto-wake":
+      return { action: "auto_wake" };
+    case "/autowake on":
+    case "/auto-wake on":
+      return { action: "auto_wake", enabled: true };
+    case "/autowake off":
+    case "/auto-wake off":
+      return { action: "auto_wake", enabled: false };
     default:
       return null;
   }
 }
-__name(parsePowerAction, "parsePowerAction");
+__name(parseChatCommand, "parseChatCommand");
 var InboundQueue = class {
   // The agent feed reads this queue directly over /agent/v1/updates; the
   // Supabase mirror (wa_relay_inbox) was removed with the Phase 9 D9 decision
@@ -144714,6 +144723,10 @@ var InboundQueue = class {
     } catch {
     }
     if (added) storage.sql.exec("UPDATE inbound_message SET notified = 1");
+    try {
+      storage.sql.exec("ALTER TABLE inbound_message ADD COLUMN from_me INTEGER NOT NULL DEFAULT 0");
+    } catch {
+    }
     storage.sql.exec("CREATE INDEX IF NOT EXISTS inbound_unnotified ON inbound_message (seq) WHERE notified = 0");
   }
   storage;
@@ -144745,16 +144758,17 @@ var InboundQueue = class {
         const ts = toNumber(message.messageTimestamp);
         if (!Number.isSafeInteger(ts) || ts < since) continue;
         const text = inboundText(message);
-        if (!text || parsePowerAction(text)) continue;
+        if (!text || parseChatCommand(text)) continue;
         const result = this.storage.sql.exec(
-          `INSERT INTO inbound_message (account, wa_message_id, chat_jid, text, message_ts, event_type)
-           VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (account, wa_message_id) DO NOTHING RETURNING seq`,
+          `INSERT INTO inbound_message (account, wa_message_id, chat_jid, text, message_ts, event_type, from_me)
+           VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account, wa_message_id) DO NOTHING RETURNING seq`,
           account,
           id,
           chat.endsWith("@g.us") ? chat : lid || account,
           text,
           ts,
-          type
+          type,
+          fromMe ? 1 : 0
         );
         inserted += result.toArray().length;
       }
@@ -144784,7 +144798,7 @@ var InboundQueue = class {
   /** Rows no poller has received and no notice has covered — the auto-notice candidate set. */
   unnotified(limit = 50) {
     return this.storage.sql.exec(
-      "SELECT seq, account, text FROM inbound_message WHERE notified = 0 ORDER BY seq LIMIT ?",
+      "SELECT seq, account, text, chat_jid, from_me FROM inbound_message WHERE notified = 0 ORDER BY seq LIMIT ?",
       limit
     ).toArray();
   }
@@ -144822,10 +144836,11 @@ __name(shortRepo, "shortRepo");
 var TYPING_PLACEHOLDER_TTL_MS = 6e5;
 var WAKE_RETRY_MS = 1e4;
 var WAKE_DEADLINE_MS = 12e4;
+var AUTO_WAKE_PENDING_MS = 12e4;
 var POWER_COMMAND_RETENTION_MS = 6e5;
 var POWER_TIMEOUT_MS = 15e3;
 var AGENT_CHAT_SUBJECT_MAX = 25;
-async function edgePower(env2, action, requestId) {
+async function edgePower(env2, action, requestId, enabled) {
   const url = env2.WA_POWER_URL;
   const linkId = env2.LINK_ID;
   if (!url || !linkId) {
@@ -144841,7 +144856,11 @@ async function edgePower(env2, action, requestId) {
         "content-type": "application/json",
         "x-power-request-id": requestId
       },
-      body: JSON.stringify({ action, link_id: linkId }),
+      body: JSON.stringify({
+        action,
+        link_id: linkId,
+        ...enabled === void 0 ? {} : { enabled }
+      }),
       signal: controller.signal
     });
     const edge = await response.json();
@@ -144936,6 +144955,9 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   boundAt = 0;
   bindCursor = null;
   wakePendingUntil = 0;
+  autoWakePendingUntil = 0;
+  autoWakeNotifiedSeq = 0;
+  autoWakeLoaded = false;
   powerWork = Promise.resolve();
   typingWork = Promise.resolve();
   welcomePending = false;
@@ -144952,7 +144974,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         Buffer: typeof Buffer !== "undefined",
         WebAssembly: typeof WebAssembly !== "undefined"
       },
-      commands: ["/wake", "/sleep"],
+      commands: ["/wake", "/sleep", "/autowake on|off"],
       ts: (/* @__PURE__ */ new Date()).toISOString()
     });
   }
@@ -145036,8 +145058,8 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     await this.loadBind();
     return this.boundAt > 0 && Date.now() - this.boundAt < BIND_NOTICE_GRACE_MS && this.lastPollAt < this.boundAt;
   }
-  /** Recognize /wake and /sleep from the owner's self-chat or the agent group. */
-  powerCommand(me, agentChatJid, message, type) {
+  /** Recognize /wake, /sleep and /autowake from the owner's self-chat or the agent group. */
+  chatCommand(me, agentChatJid, message, type) {
     if (type !== "notify" && type !== "append") return null;
     const ts = toNumber(message.messageTimestamp);
     const age = Date.now() / 1e3 - ts;
@@ -145048,7 +145070,14 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     const account = jidNormalizedUser(me.id);
     const lid = jidNormalizedUser(me.lid);
     if (!chat || chat !== account && chat !== lid && chat !== agentChatJid) return null;
-    return parsePowerAction(inboundText(message));
+    return parseChatCommand(inboundText(message));
+  }
+  /** Persisted auto-wake markers survive DO eviction; load them once per instance. */
+  async loadAutoWake() {
+    if (this.autoWakeLoaded) return;
+    this.autoWakePendingUntil = await this.ctx.storage.get("autoWakePendingUntil") ?? 0;
+    this.autoWakeNotifiedSeq = await this.ctx.storage.get("autoWakeNotifiedSeq") ?? 0;
+    this.autoWakeLoaded = true;
   }
   serializePower(work) {
     const next = this.powerWork.then(work);
@@ -145067,9 +145096,9 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       replyStatus: sent && !sent.ok ? sent.status : void 0
     }));
   }
-  async applyPower(action, requestId, attempt) {
+  async applyPower(action, requestId, attempt, enabled) {
     const startedAt = Date.now();
-    const result = await edgePower(this.env, action, requestId);
+    const result = await edgePower(this.env, action, requestId, enabled);
     console.log(JSON.stringify({
       event: "power_attempt",
       requestId,
@@ -145079,7 +145108,8 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       elapsedMs: Date.now() - startedAt,
       status: result.status,
       error: result.body.edge?.error ?? result.body.error,
-      state: result.body.edge?.state
+      state: result.body.edge?.state,
+      skipped: result.body.edge?.skipped
     }));
     if (result.body.ok) {
       this.wakePendingUntil = action === "wake" && result.body.edge?.state !== "available" ? Date.now() + WAKE_DEADLINE_MS : 0;
@@ -145092,7 +145122,10 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       if (action === "wake") {
         return edge?.state === "available" ? "Workspace is already awake." : "Waking the workspace.";
       }
-      return edge?.state === "stopped" ? "Workspace is already asleep." : "Putting the workspace to sleep.";
+      if (action === "sleep") {
+        return edge?.state === "stopped" ? "Workspace is already asleep." : "Putting the workspace to sleep.";
+      }
+      return edge?.auto_wake === true ? "Auto wake is on." : "Auto wake is off.";
     }
     switch (edge?.error ?? error) {
       case "wake_throttled":
@@ -145112,7 +145145,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       case "edge_unavailable":
         return "Couldn't confirm the power request. Check the dashboard before retrying.";
       default:
-        return `Couldn't ${action} the workspace. Try again shortly.`;
+        return action === "set_auto_wake" ? "Couldn't change auto wake. Try again shortly." : `Couldn't ${action} the workspace. Try again shortly.`;
     }
   }
   async runChatPowerCommand(messageId, command) {
@@ -145130,6 +145163,26 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       await this.cancelPendingWake();
       const result = await this.applyPower("sleep", command.requestId, 1);
       await this.sendPowerReply(command, "result", this.powerReply("sleep", result));
+      return;
+    }
+    if (command.action === "auto_wake") {
+      const result = await this.applyPower(
+        "set_auto_wake",
+        command.requestId,
+        1,
+        command.enabled
+      );
+      let text;
+      if (!result.body.ok) {
+        text = this.powerReply("set_auto_wake", result);
+      } else if (command.enabled === true) {
+        text = "Auto wake is on. I'll wake this workspace when you message the group.";
+      } else if (command.enabled === false) {
+        text = "Auto wake is off.";
+      } else {
+        text = result.body.edge?.auto_wake === true ? "Auto wake is on." : "Auto wake is off.";
+      }
+      await this.sendPowerReply(command, "result", text);
       return;
     }
     if (await this.ctx.storage.get("pendingWake")) {
@@ -145190,7 +145243,67 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     await this.sendPowerReply(pending, "result", this.powerReply("wake", result));
   }
   async powerNoticeSuppressed() {
-    return Date.now() < this.wakePendingUntil || Boolean(await this.ctx.storage.get("pendingWake"));
+    await this.loadAutoWake();
+    return Date.now() < this.wakePendingUntil || Date.now() < this.autoWakePendingUntil || Boolean(await this.ctx.storage.get("pendingWake"));
+  }
+  /**
+   * Owner message in the agent group with no live poller: ask Edge to start the
+   * bound workspace, acknowledge once, and leave the rows queued for the first
+   * poll. Returns true when the notice must be suppressed.
+   */
+  async autoWake(rows) {
+    const agentChat = await this.ctx.storage.get("agentChatJid");
+    if (!agentChat) return false;
+    const ownerRows = rows.filter(
+      (row) => row.from_me === 1 && row.chat_jid === agentChat
+    );
+    if (!ownerRows.length) return false;
+    await this.loadAutoWake();
+    if (Date.now() < this.autoWakePendingUntil) return true;
+    if (await this.ctx.storage.get("pendingWake")) return false;
+    const result = await this.applyPower("auto_wake", crypto.randomUUID(), 1);
+    const { edge } = result.body;
+    this.log("auto_wake.result", {
+      rows: rows.length,
+      status: result.status,
+      state: edge?.state,
+      error: edge?.error,
+      skipped: edge?.skipped
+    });
+    if (result.status === 409 && (edge?.state === "stopping" || edge?.error === "github_start_conflict")) {
+      await this.noteAutoWakePending();
+      await this.armAt(Date.now() + WAKE_RETRY_MS);
+      return true;
+    }
+    const alreadyWaking = edge?.already === true && edge?.state !== "available";
+    const waking = result.status === 429 && edge?.error === "wake_throttled";
+    if (!(result.status === 202 || alreadyWaking || waking)) return false;
+    await this.noteAutoWakePending();
+    await this.notifyAutoWake(rows);
+    return true;
+  }
+  async noteAutoWakePending() {
+    this.wakePendingUntil = Date.now() + WAKE_DEADLINE_MS;
+    this.autoWakePendingUntil = Date.now() + AUTO_WAKE_PENDING_MS;
+    await this.ctx.storage.put("autoWakePendingUntil", this.autoWakePendingUntil);
+  }
+  /** One acknowledgement per burst; the seq guard survives DO eviction. */
+  async notifyAutoWake(rows) {
+    const lastSeq = rows.reduce((max, row) => Math.max(max, row.seq), 0);
+    if (lastSeq <= this.autoWakeNotifiedSeq) return;
+    const to = await this.ctx.storage.get("agentChatJid") ?? void 0;
+    const sent = await this.sendText(
+      "Waking your workspace \u2014 I'll run your message as soon as it's up.",
+      to,
+      8e3
+    );
+    if (!sent.ok) {
+      this.log("auto_wake.notice_failed", { error: sent.error });
+      return;
+    }
+    this.autoWakeNotifiedSeq = lastSeq;
+    await this.ctx.storage.put("autoWakeNotifiedSeq", lastSeq);
+    this.log("auto_wake.notice", { seq: lastSeq, target: to ? "agent_chat" : "self" });
   }
   // ---------- persistence (DO SQLite) ----------
   async loadCreds() {
@@ -145338,14 +145451,14 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         const receivedAt = Date.now();
         const agentChatJid = await this.ctx.storage.get("agentChatJid");
         for (const m2 of messages) {
-          const action = this.powerCommand(sock.user, agentChatJid ?? null, m2, type);
-          if (!action || !m2.key.id) {
+          const parsed = this.chatCommand(sock.user, agentChatJid ?? null, m2, type);
+          if (!parsed || !m2.key.id) {
             rest.push(m2);
             continue;
           }
           const messageId = m2.key.id;
           const command = {
-            action,
+            ...parsed,
             requestId: crypto.randomUUID(),
             eventType: type,
             sentAt: toNumber(m2.messageTimestamp) * 1e3,
@@ -145448,6 +145561,10 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     const why = this.pollInFlight ? "polling" : Date.now() - this.lastPollAt < 8e3 ? "client-live" : rows.length ? "" : "no-rows";
     if (why) {
       this.log("notice.skip", { why, rows: rows.length });
+      return;
+    }
+    if (await this.autoWake(rows)) {
+      this.log("notice.skip", { why: "auto-wake", rows: rows.length });
       return;
     }
     const n = rows.length;
@@ -146053,6 +146170,9 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
     }
     if (this.pollInFlight || this.agentPollGen !== genBefore) {
       return json({ ok: true, connection: "open", fresh: true, unnotified: rows.length });
+    }
+    if (await this.autoWake(rows)) {
+      return json({ ok: true, connection: "open", fresh: true, waking: true, unnotified: rows.length });
     }
     const n = rows.length;
     const body = `\u{1F4F1} Your workspace isn't running.
