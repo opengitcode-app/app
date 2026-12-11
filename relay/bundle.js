@@ -144689,9 +144689,11 @@ function parsePowerAction(text) {
 }
 __name(parsePowerAction, "parsePowerAction");
 var InboundQueue = class {
-  constructor(storage, config2) {
+  // The agent feed reads this queue directly over /agent/v1/updates; the
+  // Supabase mirror (wa_relay_inbox) was removed with the Phase 9 D9 decision
+  // and its flush path is gone — no external writes, retention by curation.
+  constructor(storage) {
     this.storage = storage;
-    this.config = config2;
     storage.sql.exec(`CREATE TABLE IF NOT EXISTS inbound_link (
       account TEXT PRIMARY KEY, since INTEGER NOT NULL
     )`);
@@ -144703,11 +144705,8 @@ var InboundQueue = class {
       text TEXT NOT NULL,
       message_ts INTEGER NOT NULL,
       event_type TEXT NOT NULL,
-      attempts INTEGER NOT NULL DEFAULT 0,
-      synced INTEGER NOT NULL DEFAULT 0,
       UNIQUE (account, wa_message_id)
     )`);
-    storage.sql.exec("CREATE INDEX IF NOT EXISTS inbound_pending ON inbound_message (seq) WHERE synced = 0");
     let added = false;
     try {
       storage.sql.exec("ALTER TABLE inbound_message ADD COLUMN notified INTEGER NOT NULL DEFAULT 0");
@@ -144718,7 +144717,6 @@ var InboundQueue = class {
     storage.sql.exec("CREATE INDEX IF NOT EXISTS inbound_unnotified ON inbound_message (seq) WHERE notified = 0");
   }
   storage;
-  config;
   static {
     __name(this, "InboundQueue");
   }
@@ -144733,11 +144731,15 @@ var InboundQueue = class {
     const lid = jidNormalizedUser(me.lid);
     return this.storage.transaction(async () => {
       const since = this.activate(me);
+      const agentChat = await this.storage.get("agentChatJid") ?? "";
       let inserted = 0;
       for (const message of messages) {
         const { id, fromMe, remoteJid } = message.key;
         const chat = jidNormalizedUser(remoteJid ?? void 0);
-        if (!id || !fromMe || sentIds.has(id) || !chat || chat !== account && chat !== lid) continue;
+        if (!id || sentIds.has(id) || !chat) continue;
+        if (chat.endsWith("@g.us")) {
+          if (chat !== agentChat) continue;
+        } else if (!fromMe || chat !== account && chat !== lid) continue;
         const ts = toNumber(message.messageTimestamp);
         if (!Number.isSafeInteger(ts) || ts < since) continue;
         const text = inboundText(message);
@@ -144747,21 +144749,15 @@ var InboundQueue = class {
            VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (account, wa_message_id) DO NOTHING RETURNING seq`,
           account,
           id,
-          lid || account,
+          chat.endsWith("@g.us") ? chat : lid || account,
           text,
           ts,
           type
         );
         inserted += result.toArray().length;
       }
-      if (inserted) await this.schedule();
       return inserted;
     });
-  }
-  pendingCount() {
-    return this.storage.sql.exec(
-      "SELECT count(*) AS count FROM inbound_message WHERE synced = 0"
-    ).one().count;
   }
   /** Rows after a cursor, oldest first — the Agent Platform updates feed. */
   after(seq, limit) {
@@ -144779,7 +144775,7 @@ var InboundQueue = class {
   /** Latest row for a wamid, for read receipts (manual §3). */
   byMessageId(id) {
     return this.storage.sql.exec(
-      "SELECT chat_jid FROM inbound_message WHERE wa_message_id = ? ORDER BY seq DESC LIMIT 1",
+      "SELECT chat_jid, seq FROM inbound_message WHERE wa_message_id = ? ORDER BY seq DESC LIMIT 1",
       id
     ).toArray()[0];
   }
@@ -144795,45 +144791,6 @@ var InboundQueue = class {
     const placeholders = seqs.map(() => "?").join(", ");
     this.storage.sql.exec(`UPDATE inbound_message SET notified = 1 WHERE seq IN (${placeholders})`, ...seqs);
   }
-  async schedule() {
-    if (this.config.SUPABASE_URL && this.config.SUPABASE_SERVICE_ROLE_KEY && this.pendingCount() && await this.storage.getAlarm() === null) {
-      await this.storage.setAlarm(Date.now() + 1e3);
-    }
-  }
-  async flush() {
-    const { SUPABASE_URL: project, SUPABASE_SERVICE_ROLE_KEY: key } = this.config;
-    if (!project || !key) return;
-    const batch = this.storage.sql.exec(
-      `SELECT seq, account, wa_message_id, chat_jid, text, message_ts, event_type, attempts
-       FROM inbound_message WHERE synced = 0 ORDER BY seq LIMIT 50`
-    ).toArray();
-    if (!batch.length) return;
-    const delay2 = 3e4 * 2 ** Math.min(batch[0].attempts, 5);
-    await this.storage.setAlarm(Date.now() + delay2);
-    const keys = batch.flatMap((row) => [row.account, row.wa_message_id]);
-    const placeholders = batch.map(() => "(?, ?)").join(", ");
-    const selected = `WHERE (account, wa_message_id) IN (VALUES ${placeholders})`;
-    this.storage.sql.exec(`UPDATE inbound_message SET attempts = attempts + 1 ${selected}`, ...keys);
-    const url = new URL("/rest/v1/wa_relay_inbox", project);
-    url.searchParams.set("on_conflict", "account,wa_message_id");
-    const response = await fetch(url, {
-      method: "POST",
-      headers: {
-        apikey: key,
-        "content-type": "application/json",
-        prefer: "resolution=ignore-duplicates,return=minimal",
-        ...key.startsWith("sb_secret_") ? {} : { authorization: `Bearer ${key}` }
-      },
-      body: JSON.stringify(batch.map(({ seq, attempts, ...row }) => row)),
-      redirect: "manual",
-      signal: AbortSignal.timeout(1e4)
-    });
-    await response.body?.cancel();
-    if (!response.ok) throw new Error(`Supabase inbox write failed: HTTP ${response.status}`);
-    this.storage.sql.exec(`UPDATE inbound_message SET synced = 1, text = '' ${selected}`, ...keys);
-    if (this.pendingCount()) await this.storage.setAlarm(Date.now() + 1e3);
-    else await this.storage.deleteAlarm();
-  }
 };
 
 // src/index.ts
@@ -144848,10 +144805,18 @@ function json(data, status = 200) {
 }
 __name(json, "json");
 var BIND_OPERATION_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+var TYPING_PLACEHOLDER_TEXT = "\u2728 Working\u2026";
+function withAgentMark(text) {
+  if (text.includes("\u2728")) return text;
+  return text.startsWith("`") ? "`\u2728 " + text.slice(1) : "\u2728 " + text;
+}
+__name(withAgentMark, "withAgentMark");
+var TYPING_PLACEHOLDER_TTL_MS = 6e5;
 var WAKE_RETRY_MS = 1e4;
 var WAKE_DEADLINE_MS = 12e4;
 var POWER_COMMAND_RETENTION_MS = 6e5;
 var POWER_TIMEOUT_MS = 15e3;
+var AGENT_CHAT_SUBJECT_MAX = 25;
 async function edgePower(env2, action, requestId) {
   const url = env2.WA_POWER_URL;
   const linkId = env2.LINK_ID;
@@ -144948,7 +144913,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   static {
     __name(this, "WhatsSession");
   }
-  inbound = new InboundQueue(this.ctx.storage, this.env);
+  inbound = new InboundQueue(this.ctx.storage);
   sock = null;
   lastQr = null;
   connection = "closed";
@@ -144964,10 +144929,13 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   bindCursor = null;
   wakePendingUntil = 0;
   powerWork = Promise.resolve();
+  typingWork = Promise.resolve();
   welcomePending = false;
   welcomeName = "";
   bindLoaded = false;
   welcomeSending = false;
+  agentChatName = "";
+  agentChatWork = null;
   async health() {
     return json({
       ok: true,
@@ -144987,6 +144955,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     this.bindCursor = await this.ctx.storage.get("bindCursor") ?? null;
     this.welcomePending = await this.ctx.storage.get("welcomePending") === true;
     this.welcomeName = await this.ctx.storage.get("welcomeName") ?? "";
+    this.agentChatName = await this.ctx.storage.get("agentChatName") ?? "";
     this.bindLoaded = true;
   }
   /**
@@ -144994,7 +144963,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
    * sent it while the rotation was still bringing the socket down) and remembers
    * the feed cursor, so messages sent during the workspace restart are delivered.
    */
-  async bind(operationId, workspaceName) {
+  async bind(operationId, workspaceName, repoName) {
     return this.serializePower(async () => {
       await this.loadBind();
       const previous = await this.ctx.storage.get("bindOperationId");
@@ -145004,26 +144973,35 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       await this.cancelPendingWake();
       this.wakePendingUntil = 0;
       this.agentPollGen++;
-      return this.prepareBind(operationId, workspaceName);
+      return this.prepareBind(operationId, workspaceName, repoName);
     });
   }
-  async prepareBind(operationId, workspaceName) {
+  async prepareBind(operationId, workspaceName, repoName) {
     const now = Date.now();
     const cursor = this.inbound.maxSeq();
     this.boundAt = now;
     this.bindCursor = cursor;
     this.welcomePending = true;
     this.welcomeName = workspaceName ?? "";
+    if (repoName) this.agentChatName = repoName;
     await this.armAt(now + 1e3);
+    const renameChat = Boolean(repoName) && Boolean(await this.ctx.storage.get("agentChatJid"));
     await this.ctx.storage.put({
       boundAt: now,
       bindCursor: cursor,
       welcomePending: true,
       bindOperationId: operationId ?? null,
-      welcomeName: this.welcomeName
+      welcomeName: this.welcomeName,
+      agentChatName: this.agentChatName,
+      agentChatRenamePending: renameChat
     });
     this.log("bind", { cursor });
-    if (this.connection === "open") this.ctx.waitUntil(this.sendWelcome());
+    if (this.connection === "open") {
+      this.ctx.waitUntil((async () => {
+        await this.ensureAgentChat().catch((error) => this.log("agent_chat.error", String(error)));
+        await this.sendWelcome();
+      })());
+    }
     return json({ ok: true, operation_id: operationId, boundAt: now, bindCursor: cursor, connection: this.connection });
   }
   /** Sends the one welcome per bind; retried on reconnect/alarm while pending. */
@@ -145032,14 +145010,15 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     if (!this.welcomePending || this.welcomeSending) return;
     this.welcomeSending = true;
     try {
-      const sent = await this.sendText(welcomeMessage(this.welcomeName), void 0, 0);
+      const agentChatJid = await this.ctx.storage.get("agentChatJid");
+      const sent = await this.sendText(welcomeMessage(this.welcomeName), agentChatJid ?? void 0, 0);
       if (!sent.ok) {
         this.log("welcome.failed", { error: sent.error });
         return;
       }
       this.welcomePending = false;
       await this.ctx.storage.put("welcomePending", false);
-      this.log("welcome.sent", { id: sent.id });
+      this.log("welcome.sent", { id: sent.id, target: agentChatJid ? "agent_chat" : "self" });
     } finally {
       this.welcomeSending = false;
     }
@@ -145323,7 +145302,6 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       if (typeof connection === "string") this.connection = connection;
       if (connection === "open") {
         if (sock.user) this.inbound.activate(sock.user);
-        this.scheduleInbound();
         this.userId = me?.id ?? sock.user?.id ?? null;
         this.userLid = me?.lid ?? sock.user?.lid ?? null;
         void this.ctx.storage.put(
@@ -145332,7 +145310,10 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         );
         void this.saveCreds();
         this.lastQr = null;
-        this.ctx.waitUntil(this.sendWelcome());
+        this.ctx.waitUntil((async () => {
+          await this.ensureAgentChat().catch((error) => this.log("agent_chat.error", String(error)));
+          await this.sendWelcome();
+        })());
       } else if (connection === "close" && this.sock === sock) {
         this.ctx.waitUntil(this.armNoticeLoop().catch(() => {
         }));
@@ -145414,18 +145395,10 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     };
     return logger;
   }
-  scheduleInbound() {
-    this.ctx.waitUntil(this.inbound.schedule().catch((error) => this.log("ingest.error", String(error))));
-  }
   async alarm() {
     await this.serializePower(() => this.retryPendingWake()).catch(
       () => console.error(JSON.stringify({ event: "power_retry_failed" }))
     );
-    try {
-      await this.inbound.flush();
-    } catch (error) {
-      this.log("ingest.error", String(error));
-    }
     try {
       if (this.connection !== "open") {
         await this.ensureSocket();
@@ -145438,6 +145411,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         }
       }
       await this.sendWelcome();
+      await this.serializeTyping(() => this.expireTypingPlaceholder()).catch(() => void 0);
       await this.noticeDown();
     } catch (error) {
       this.log("notice.error", String(error));
@@ -145530,11 +145504,12 @@ Send /wake here to start it, then resend your message${n > 1 ? "s" : ""} \u2014 
       hasQr: this.lastQr !== null,
       autoReply: this.autoReply,
       messageCount: this.messages.length,
-      pendingIngest: this.inbound.pendingCount(),
       sentIdsTracked: this.sentIds.size,
       boundAt: this.boundAt,
       bindCursor: this.bindCursor,
       welcomePending: this.welcomePending,
+      agentChatJid: await this.ctx.storage.get("agentChatJid") ?? null,
+      agentChatName: this.agentChatName,
       recentEvents: this.events.slice(-10)
     });
   }
@@ -145593,11 +145568,97 @@ This page refreshes every 15 s for a fresh QR.</p>
 </body></html>`;
     return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
   }
+  /** Serialize progress messages and replies so a fast reply cannot overtake its status. */
+  serializeTyping(work) {
+    const run = this.typingWork.then(work, work);
+    this.typingWork = run.catch(() => void 0);
+    return run;
+  }
+  async showTypingPlaceholder(jid, messageId, seq, progress) {
+    const current = await this.ctx.storage.get("typingPlaceholder");
+    const text = withAgentMark(progress || TYPING_PLACEHOLDER_TEXT);
+    if (current?.messageId === messageId) {
+      if (progress && text !== current.text) {
+        const edit = await this.sendText(text, current.jid, 0, current.key);
+        if (!edit.ok) {
+          console.log(JSON.stringify({ event: "wa_progress", action: "edit_failed", status: edit.status }));
+          return;
+        }
+        current.text = text;
+        console.log(JSON.stringify({ event: "wa_progress", action: "edited" }));
+      }
+      await this.ctx.storage.put({
+        typingPlaceholder: { ...current, at: Date.now() },
+        typingLastSeq: seq
+      });
+      return;
+    }
+    const lastSeq = await this.ctx.storage.get("typingLastSeq") ?? (current ? this.inbound.byMessageId(current.messageId)?.seq : void 0);
+    if (lastSeq !== void 0 && seq <= lastSeq) return;
+    let result;
+    if (current?.key.id) {
+      result = await this.sendText(text, current.jid, 0, current.key);
+      if (result.ok) {
+        await this.ctx.storage.put({
+          typingPlaceholder: { jid: current.jid, messageId, key: current.key, at: Date.now(), text },
+          typingLastSeq: seq
+        });
+        return;
+      }
+      this.log("typing.placeholder_failed", { status: result.status });
+      return;
+    }
+    result = await this.sendText(text, jid);
+    if (!result.ok) {
+      this.log("typing.placeholder_failed", { status: result.status });
+      return;
+    }
+    const placeholder = {
+      jid: result.jid,
+      messageId,
+      key: { remoteJid: result.jid, id: result.id, fromMe: true },
+      at: Date.now(),
+      text
+    };
+    await this.ctx.storage.put({ typingPlaceholder: placeholder, typingLastSeq: seq });
+    console.log(JSON.stringify({ event: "wa_progress", action: current ? "replaced" : "created" }));
+    if (current) await this.deleteTypingMessage(current);
+  }
+  async deleteTypingMessage(current) {
+    if (this.connection !== "open" || !this.sock) return false;
+    try {
+      await this.sock.sendMessage(current.jid, { delete: current.key });
+      return true;
+    } catch {
+      this.log("typing.cleanup_failed", {});
+      return false;
+    }
+  }
+  /** Delete the leftover status message, then delete its tombstone so the thread shows only the reply. */
+  async removeTypingPlaceholder(current) {
+    if (!await this.deleteTypingMessage(current)) return;
+    await this.ctx.storage.delete("typingPlaceholder");
+    const tombstone = {
+      jid: current.jid,
+      messageId: current.messageId,
+      key: { remoteJid: current.jid, id: current.messageId, fromMe: true },
+      at: Date.now(),
+      text: ""
+    };
+    if (await this.deleteTypingMessage(tombstone)) return;
+    this.log("typing.tombstone_delete_failed", { jid: current.jid });
+  }
+  async expireTypingPlaceholder() {
+    const current = await this.ctx.storage.get("typingPlaceholder");
+    if (current && Date.now() - current.at >= TYPING_PLACEHOLDER_TTL_MS) {
+      await this.removeTypingPlaceholder(current);
+    }
+  }
   /**
    * Shared send path for /send and the Agent Platform messages endpoint. `waitOpenMs` bounds the
    * wait for a connecting socket; the legacy /send contract keeps its immediate 409.
    */
-  async sendText(text, to, waitOpenMs = 0) {
+  async sendText(text, to, waitOpenMs = 0, edit) {
     await this.ensureSocket();
     const deadline = Date.now() + waitOpenMs;
     while (this.connection !== "open" && Date.now() < deadline) {
@@ -145617,7 +145678,7 @@ This page refreshes every 15 s for a fresh QR.</p>
     this.sentIds.add(id);
     let result;
     try {
-      result = await sock.sendMessage(jid, { text }, { messageId: id });
+      result = await sock.sendMessage(jid, { text, ...edit ? { edit } : {} }, { messageId: id });
     } catch (error) {
       this.sentIds.delete(id);
       return { ok: false, status: 500, error: String(error) };
@@ -145637,6 +145698,141 @@ This page refreshes every 15 s for a fresh QR.</p>
       pn: digits(me?.id ?? this.userId ?? void 0),
       lid: digits(me?.lid ?? this.userLid ?? void 0)
     };
+  }
+  // ---------- dedicated agent group chat (plan 2026-12-10, D1) ----------
+  /** One attempt at a time; createAgentChat re-checks storage, so retries are idempotent. */
+  ensureAgentChat() {
+    if (!this.agentChatWork) {
+      this.agentChatWork = this.createAgentChat().finally(() => {
+        this.agentChatWork = null;
+      });
+    }
+    return this.agentChatWork;
+  }
+  /**
+   * Create the dedicated agent group chat once per link, or reuse the stored
+   * one. Creation failure is not fatal: the link completes on the self-chat
+   * (plan §6.2.4) and the dashboard offers a retry.
+   */
+  async createAgentChat() {
+    await this.loadBind();
+    await this.ensureSocket();
+    const deadline = Date.now() + 8e3;
+    while (this.connection !== "open" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    if (this.connection !== "open" || !this.sock) {
+      return { ok: false, status: 503, error: "not connected" };
+    }
+    const existing = await this.ctx.storage.get("agentChatJid");
+    if (existing) {
+      try {
+        const meta2 = await this.sock.groupMetadata(existing);
+        let name2 = meta2.subject;
+        if (await this.ctx.storage.get("agentChatRenamePending") === true) {
+          await this.ctx.storage.delete("agentChatRenamePending");
+          const desired = (this.agentChatName || "").trim().slice(0, AGENT_CHAT_SUBJECT_MAX);
+          if (desired && name2 !== desired) {
+            try {
+              await this.sock.groupUpdateSubject(existing, desired);
+              name2 = desired;
+              console.log(JSON.stringify({ event: "agent_chat.renamed", jid: existing, name: desired }));
+            } catch (error) {
+              console.log(JSON.stringify({ event: "agent_chat.rename_failed", jid: existing, error: String(error) }));
+            }
+          }
+        }
+        await this.ctx.storage.put("agentChatName", name2 || existing);
+        return { ok: true, jid: existing, name: name2, created: false };
+      } catch {
+        this.log("agent_chat.stale", { jid: existing });
+        await this.ctx.storage.delete("agentChatJid");
+      }
+    }
+    const owner = jidNormalizedUser(this.sock.user?.id ?? this.userId ?? void 0);
+    if (!owner) return { ok: false, status: 503, error: "no account identity" };
+    const subject = (this.agentChatName || this.welcomeName || "OpenCode agent chat").trim().slice(0, AGENT_CHAT_SUBJECT_MAX) || "OpenCode agent chat";
+    let meta;
+    try {
+      meta = await this.sock.groupCreate(subject, [owner]);
+    } catch (error) {
+      this.log("agent_chat.create_failed", { subject, error: String(error) });
+      console.log(JSON.stringify({ event: "agent_chat.create_failed", subject }));
+      return { ok: false, status: 500, error: "group create failed" };
+    }
+    const jid = jidNormalizedUser(meta.id);
+    if (!jid?.endsWith("@g.us")) {
+      console.log(JSON.stringify({ event: "agent_chat.create_failed", error: "no group id" }));
+      return { ok: false, status: 500, error: "group create returned no id" };
+    }
+    const name = meta.subject || subject;
+    await this.ctx.storage.put({
+      agentChatJid: jid,
+      agentChatName: name,
+      agentChatCreatedAt: Date.now()
+    });
+    console.log(JSON.stringify({ event: "agent_chat.created", jid, name }));
+    await this.sendAgentChatInvite(jid);
+    return { ok: true, jid, name, created: true };
+  }
+  /** D1.4 — one-tap handoff: the invite link lands in the self-chat with instructions. */
+  async sendAgentChatInvite(jid) {
+    try {
+      const code = await this.sock?.groupInviteCode(jid);
+      if (!code) {
+        console.log(JSON.stringify({ event: "agent_chat.invite_failed", jid, error: "no invite code" }));
+        return;
+      }
+      const name = this.agentChatName || "your agent chat";
+      const text = `Open your agent chat "${name}": https://chat.whatsapp.com/${code}
+Prompts sent there reach the agent; this chat stays for /wake, /sleep and notices.`;
+      const sent = await this.sendText(text, void 0, 0);
+      console.log(JSON.stringify({
+        event: sent.ok ? "agent_chat.invite_sent" : "agent_chat.invite_failed",
+        jid,
+        ...sent.ok ? {} : { status: sent.status }
+      }));
+    } catch (error) {
+      console.log(JSON.stringify({ event: "agent_chat.invite_failed", jid, error: String(error) }));
+    }
+  }
+  /** POST /group-create { name? } — create (or reuse) the dedicated agent chat. */
+  async groupCreate(body) {
+    await this.loadBind();
+    const name = typeof body?.name === "string" ? body.name.trim().slice(0, 120) : "";
+    if (name && !await this.ctx.storage.get("agentChatJid")) {
+      this.agentChatName = name;
+      await this.ctx.storage.put("agentChatName", name);
+    }
+    const result = await this.ensureAgentChat();
+    if (!result.ok) return json({ ok: false, error: result.error }, result.status);
+    return json({ ok: true, jid: result.jid, name: result.name, created: result.created });
+  }
+  /** POST /group-rename { name } — rename the dedicated agent chat while linked. */
+  async groupRename(body) {
+    const name = typeof body?.name === "string" ? body.name.trim() : "";
+    if (!name) return json({ ok: false, error: "name=<new group subject> is required" }, 400);
+    const jid = await this.ctx.storage.get("agentChatJid");
+    if (!jid) return json({ ok: false, error: "no agent chat" }, 404);
+    await this.ensureSocket();
+    const deadline = Date.now() + 8e3;
+    while (this.connection !== "open" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    if (this.connection !== "open" || !this.sock) {
+      return json({ ok: false, error: "not connected", connection: this.connection }, 503);
+    }
+    const subject = name.slice(0, AGENT_CHAT_SUBJECT_MAX);
+    try {
+      await this.sock.groupUpdateSubject(jid, subject);
+    } catch (error) {
+      console.log(JSON.stringify({ event: "agent_chat.rename_failed", jid, error: String(error) }));
+      return json({ ok: false, error: "group rename failed" }, 500);
+    }
+    this.agentChatName = subject;
+    await this.ctx.storage.put("agentChatName", subject);
+    console.log(JSON.stringify({ event: "agent_chat.renamed", jid, name: subject }));
+    return json({ ok: true, jid, name: subject });
   }
   // ---------- Agent Platform v1 (WhatsApp Agent Platform Developer Manual v1, 2026-08-25) ----------
   agentPollGen = 0;
@@ -145730,8 +145926,8 @@ This page refreshes every 15 s for a fresh QR.</p>
       return agentError(400, 131009, "Missing or malformed required fields", 'text.body is required when type="text"');
     }
     if (text.length > 4096) return agentError(400, 100, "text.body");
-    const participant = parseUserParticipant(body.to);
-    if (!participant) {
+    const participant = body.to === void 0 ? null : parseUserParticipant(body.to);
+    if (body.to !== void 0 && !participant) {
       return agentError(
         400,
         131009,
@@ -145751,10 +145947,47 @@ This page refreshes every 15 s for a fresh QR.</p>
     }
     void opened;
     const self2 = this.selfDigits();
-    if (participant !== self2.pn && participant !== self2.lid) {
+    const replyTo = body.context?.message_id;
+    const quotedChat = typeof replyTo === "string" ? this.inbound.byMessageId(replyTo)?.chat_jid : void 0;
+    if (quotedChat?.endsWith("@g.us")) {
+      await this.ctx.storage.put("lastGroupChat", { jid: quotedChat, at: Date.now() }).catch(() => void 0);
+    } else if (!quotedChat) {
+      const last = await this.ctx.storage.get("lastGroupChat").catch(() => void 0);
+      if (last?.jid.endsWith("@g.us") && Date.now() - last.at < 3e4) {
+        await this.ctx.storage.put("lastGroupChat", { jid: last.jid, at: Date.now() }).catch(() => void 0);
+      }
+    }
+    const lastGroup = await this.ctx.storage.get("lastGroupChat").catch(() => void 0);
+    const groupChat = lastGroup?.jid.endsWith("@g.us") && Date.now() - lastGroup.at < 3e4 ? lastGroup.jid : void 0;
+    const isGroupChat = participant === void 0 && Boolean(groupChat);
+    if (!isGroupChat && participant !== self2.pn && participant !== self2.lid) {
       return agentError(403, 131005, "The recipient is not the agent's creator", "This relay delivers to the linked self-chat only");
     }
-    const result = await this.sendText(text, void 0);
+    const result = await this.serializeTyping(async () => {
+      const current = typeof replyTo === "string" ? await this.ctx.storage.get("typingPlaceholder").catch(() => void 0) : void 0;
+      const matching = current?.messageId === replyTo ? current : void 0;
+      if (typeof replyTo === "string" && !matching) {
+        console.log(JSON.stringify({ event: "wa_progress", action: "no_placeholder" }));
+      }
+      if (matching?.key.id) {
+        let edit = await this.sendText(text, matching.jid, 0, matching.key);
+        if (!edit.ok) {
+          console.log(JSON.stringify({ event: "wa_progress", action: "edit_failed", status: edit.status }));
+          await new Promise((resolve) => setTimeout(resolve, 250));
+          edit = await this.sendText(text, matching.jid, 0, matching.key);
+        }
+        if (edit.ok) {
+          await this.ctx.storage.delete("typingPlaceholder").catch(() => void 0);
+          console.log(JSON.stringify({ event: "wa_progress", action: "finalized" }));
+          return { ...edit, id: matching.key.id };
+        }
+      }
+      const sent = await this.sendText(text, matching?.jid ?? groupChat);
+      if (sent.ok && matching) {
+        await this.removeTypingPlaceholder(matching).catch(() => this.log("typing.cleanup_failed", {}));
+      }
+      return sent;
+    });
     if (!result.ok) {
       if (result.status === 503) {
         return agentError(503, 131016, "Not accepted for delivery", result.error, { "Retry-After": "3" });
@@ -145839,12 +146072,18 @@ Send /wake here to start it, then resend your message${n > 1 ? "s" : ""} \u2014 
     if (typing != null && (typeof typing !== "object" || typing.type !== "text")) {
       return agentError(400, 131009, "Missing or malformed required fields", 'typing_indicator.type must be "text"');
     }
+    const progress = typeof body.opengitcode_progress === "string" ? body.opengitcode_progress.trim().slice(0, 2e3) : void 0;
     const row = this.inbound.byMessageId(messageId);
     if (!row) {
       return agentError(400, 131009, "Missing or malformed required fields", 'Field "message_id" must be a wamid issued by this platform');
     }
     const sock = this.sock;
     if (sock && this.connection === "open") {
+      if (typing) {
+        this.ctx.waitUntil(
+          this.serializeTyping(() => this.showTypingPlaceholder(row.chat_jid, messageId, row.seq, progress)).catch(() => this.log("typing.placeholder_failed", {}))
+        );
+      }
       try {
         await sock.readMessages([{ key: { remoteJid: row.chat_jid, id: messageId, fromMe: true } }]);
       } catch {
@@ -145853,6 +146092,7 @@ Send /wake here to start it, then resend your message${n > 1 ? "s" : ""} \u2014 
         try {
           await sock.sendPresenceUpdate("composing", row.chat_jid);
         } catch {
+          this.log("typing.presence_failed", {});
         }
       }
     }
@@ -145928,11 +146168,12 @@ Send /wake here to start it, then resend your message${n > 1 ? "s" : ""} \u2014 
     this.bindCursor = null;
     this.welcomePending = false;
     this.welcomeName = "";
+    this.agentChatName = "";
     this.bindLoaded = false;
     this.wakePendingUntil = 0;
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
-    this.inbound = new InboundQueue(this.ctx.storage, this.env);
+    this.inbound = new InboundQueue(this.ctx.storage);
     return json({ ok: true, note: "logged out and auth state cleared" });
   }
 };
@@ -146024,12 +146265,23 @@ var index_default = {
             return json({ ok: false, error: "invalid workspace_name" }, 400);
           }
           const workspaceName = rawName?.replace(/[\r\n]+/g, " ").trim() || void 0;
-          return stub.bind(operationId, workspaceName);
+          const rawRepo = body?.repo_full_name;
+          if (rawRepo !== void 0 && (typeof rawRepo !== "string" || rawRepo.trim().length > 120)) {
+            return json({ ok: false, error: "invalid repo_full_name" }, 400);
+          }
+          const repoName = typeof rawRepo === "string" ? rawRepo.replace(/[\r\n]+/g, " ").trim() || void 0 : void 0;
+          return stub.bind(operationId, workspaceName, repoName);
         }
+        case "/group-create":
+          if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
+          return stub.groupCreate(await req.json().catch(() => null));
+        case "/group-rename":
+          if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
+          return stub.groupRename(await req.json().catch(() => null));
         case "/catchup":
           return stub.catchup();
         default:
-          return json({ ok: false, routes: ["/health", "/pair", "/link", "/paircode", "/status", "/send", "/respond", "/autoreply", "/messages", "/idle", "/reset", "/wake", "/sleep", "/catchup", "/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind"] }, 404);
+          return json({ ok: false, routes: ["/health", "/pair", "/link", "/paircode", "/status", "/send", "/respond", "/autoreply", "/messages", "/idle", "/reset", "/wake", "/sleep", "/catchup", "/group-create", "/group-rename", "/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind"] }, 404);
       }
     } catch (e) {
       return json(
