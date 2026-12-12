@@ -145703,40 +145703,31 @@ This page refreshes every 15 s for a fresh QR.</p>
     return run;
   }
   async showTypingPlaceholder(jid, messageId, seq, progress) {
-    const current = await this.ctx.storage.get("typingPlaceholder");
+    let current = await this.ctx.storage.get("typingPlaceholder");
     const text = withAgentMark(progress || TYPING_PLACEHOLDER_TEXT);
-    if (current?.messageId === messageId) {
+    const lastSeq = await this.ctx.storage.get("typingLastSeq") ?? (current ? this.inbound.byMessageId(current.messageId)?.seq : void 0);
+    if (lastSeq !== void 0 && (seq < lastSeq || seq === lastSeq && current?.messageId !== messageId)) return;
+    if (current?.key.id && current.messageId === messageId) {
       if (progress && text !== current.text) {
         const edit = await this.sendText(text, current.jid, 0, current.key);
         if (!edit.ok) {
           console.log(JSON.stringify({ event: "wa_progress", action: "edit_failed", status: edit.status }));
-          return;
+          await this.ctx.storage.delete("typingPlaceholder").catch(() => void 0);
+          current = void 0;
+        } else {
+          current.text = text;
+          console.log(JSON.stringify({ event: "wa_progress", action: "edited" }));
         }
-        current.text = text;
-        console.log(JSON.stringify({ event: "wa_progress", action: "edited" }));
       }
-      await this.ctx.storage.put({
-        typingPlaceholder: { ...current, at: Date.now() },
-        typingLastSeq: seq
-      });
-      return;
-    }
-    const lastSeq = await this.ctx.storage.get("typingLastSeq") ?? (current ? this.inbound.byMessageId(current.messageId)?.seq : void 0);
-    if (lastSeq !== void 0 && seq <= lastSeq) return;
-    let result;
-    if (current?.key.id) {
-      result = await this.sendText(text, current.jid, 0, current.key);
-      if (result.ok) {
+      if (current) {
         await this.ctx.storage.put({
-          typingPlaceholder: { jid: current.jid, messageId, key: current.key, at: Date.now(), text },
+          typingPlaceholder: { ...current, at: Date.now() },
           typingLastSeq: seq
         });
         return;
       }
-      this.log("typing.placeholder_failed", { status: result.status });
-      return;
     }
-    result = await this.sendText(text, jid);
+    const result = await this.sendText(text, jid);
     if (!result.ok) {
       this.log("typing.placeholder_failed", { status: result.status });
       return;
@@ -145750,37 +145741,22 @@ This page refreshes every 15 s for a fresh QR.</p>
     };
     await this.ctx.storage.put({ typingPlaceholder: placeholder, typingLastSeq: seq });
     console.log(JSON.stringify({ event: "wa_progress", action: current ? "replaced" : "created" }));
-    if (current) await this.deleteTypingMessage(current);
+    if (current?.key.id) await this.endTypingPlaceholder(current, "Progress ended.");
   }
-  async deleteTypingMessage(current) {
-    if (this.connection !== "open" || !this.sock) return null;
+  /** Finish an unused placeholder without creating a WhatsApp deletion notice. */
+  async endTypingPlaceholder(current, text) {
     try {
-      const sent = await this.sock.sendMessage(current.jid, { delete: current.key });
-      return sent?.key?.id ?? null;
+      const result = await this.sendText(withAgentMark(text), current.jid, 0, current.key);
+      if (!result.ok) this.log("typing.cleanup_failed", { status: result.status });
     } catch {
       this.log("typing.cleanup_failed", {});
-      return null;
     }
-  }
-  /** Delete the leftover status message, then delete its tombstone so the thread shows only the reply. */
-  async removeTypingPlaceholder(current) {
-    const revokeId = await this.deleteTypingMessage(current);
-    if (!revokeId) return;
-    await this.ctx.storage.delete("typingPlaceholder");
-    const stub = {
-      jid: current.jid,
-      messageId: revokeId,
-      key: { remoteJid: current.jid, id: revokeId, fromMe: true },
-      at: Date.now(),
-      text: ""
-    };
-    if (await this.deleteTypingMessage(stub)) return;
-    this.log("typing.tombstone_delete_failed", { jid: current.jid });
   }
   async expireTypingPlaceholder() {
     const current = await this.ctx.storage.get("typingPlaceholder");
     if (current && Date.now() - current.at >= TYPING_PLACEHOLDER_TTL_MS) {
-      await this.removeTypingPlaceholder(current);
+      await this.ctx.storage.delete("typingPlaceholder");
+      await this.endTypingPlaceholder(current, "Progress expired.");
     }
   }
   /**
@@ -146117,7 +146093,8 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
         matching?.jid ?? agentChatJid ?? groupChat
       );
       if (sent.ok && matching) {
-        await this.removeTypingPlaceholder(matching).catch(() => this.log("typing.cleanup_failed", {}));
+        await this.ctx.storage.delete("typingPlaceholder").catch(() => void 0);
+        await this.endTypingPlaceholder(matching, "Reply sent separately.");
       }
       return sent;
     });
@@ -146217,21 +146194,21 @@ Send /wake here to start it, then resend your message${n > 1 ? "s" : ""} \u2014 
     const sock = this.sock;
     if (sock && this.connection === "open") {
       if (typing) {
-        this.ctx.waitUntil(
-          this.serializeTyping(() => this.showTypingPlaceholder(row.chat_jid, messageId, row.seq, progress)).catch(() => this.log("typing.placeholder_failed", {}))
-        );
+        await this.serializeTyping(() => this.showTypingPlaceholder(row.chat_jid, messageId, row.seq, progress)).catch(() => this.log("typing.placeholder_failed", {}));
       }
-      try {
-        await sock.readMessages([{ key: { remoteJid: row.chat_jid, id: messageId, fromMe: true } }]);
-      } catch {
-      }
-      if (typing) {
+      this.ctx.waitUntil((async () => {
         try {
-          await sock.sendPresenceUpdate("composing", row.chat_jid);
+          await sock.readMessages([{ key: { remoteJid: row.chat_jid, id: messageId, fromMe: true } }]);
         } catch {
-          this.log("typing.presence_failed", {});
         }
-      }
+        if (typing) {
+          try {
+            await sock.sendPresenceUpdate("composing", row.chat_jid);
+          } catch {
+            this.log("typing.presence_failed", {});
+          }
+        }
+      })());
     }
     return json({ success: true });
   }

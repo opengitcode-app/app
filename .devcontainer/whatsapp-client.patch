@@ -1,11 +1,11 @@
 diff --git a/src/index.ts b/src/index.ts
-index faac4a7..dfa43f1 100644
+index faac4a7..cc90f92 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -101,6 +101,41 @@ type ModelRef = { providerID: string; modelID: string; name?: string }
-
+ 
  const modelKey = (m: ModelRef) => `${m.providerID}/${m.modelID}`
-
+ 
 +const V2_CHAT_COMMANDS = [
 +  "agents", "btw", "diff", "export", "find", "mcps", "plugins", "rename",
 +  "skills", "stats", "timeline", "variants", "worktrees",
@@ -44,10 +44,13 @@ index faac4a7..dfa43f1 100644
  /** The opencode operations the bridge needs; one adapter per plugin API version. */
  interface Host {
    /** V2: sessions in any project. V1: only the project the plugin loaded in. */
-@@ -115,6 +150,12 @@ interface Host {
+@@ -114,7 +149,14 @@ interface Host {
+    * Starts a turn without waiting for it. `model` is the model picked with /model (V1 sends it per prompt;
     * V2 ignores it because /model already switched the session). Resolves to an error description, or undefined.
     */
-   prompt(sessionID: string, text: string, model?: ModelRef): Promise<string | undefined>
+-  prompt(sessionID: string, text: string, model?: ModelRef): Promise<string | undefined>
++  prompt(sessionID: string, text: string, model?: ModelRef, inputID?: string): Promise<string | undefined>
++  promptStartedAt?(sessionID: string, inputID: string): Promise<number>
 +  /** Run a registered OpenCode command in the current session. */
 +  command(sessionID: string, name: string, text: string): Promise<void>
 +  listCommands(directory?: string): Promise<readonly { name: string; description?: string }[]>
@@ -57,10 +60,20 @@ index faac4a7..dfa43f1 100644
    /** Chat models from configured providers (V2: as configured for `directory`). */
    listModels(directory?: string): Promise<ModelRef[]>
    /** The model new sessions get when nothing else is chosen. */
-@@ -169,6 +210,12 @@ function clip(text: string, max: number) {
+@@ -125,7 +167,8 @@ interface Host {
+   setModel(sessionID: string, model: ModelRef): Promise<string | undefined>
+   abort(sessionID: string): Promise<void>
+   /** Text of the last assistant message created at or after `since`. */
+-  finalReply(sessionID: string, since: number): Promise<{ text: string; error?: string }>
++  finalReply(sessionID: string, since: number, until?: number): Promise<{ text: string; error?: string }>
++  progressSnapshot?(sessionID: string, since: number): Promise<Pick<TurnProgress, "tools" | "phase" | "draft"> | undefined>
+   /** Resolves to false when the request no longer exists. */
+   reply(req: PermissionRequest, reply: Reply): Promise<boolean>
+   /** V2: adds a session rule denying the question tool. Resolves to an error description, or undefined. */
+@@ -169,6 +212,12 @@ function clip(text: string, max: number) {
    return text.length <= max ? text : text.slice(0, max - 1) + "…"
  }
-
+ 
 +function commandList(title: string, entries: string[]) {
 +  if (!entries.length) return `${title}: none.`
 +  const more = entries.length > 20 ? `\n… ${entries.length - 20} more` : ""
@@ -69,8 +82,97 @@ index faac4a7..dfa43f1 100644
 +
  // Text inside ``` blocks can't contain ``` or the block breaks.
  const fence = (text: string, max: number) => "```" + clip(text.replaceAll("```", "'''"), max) + "```"
-
-@@ -387,6 +434,31 @@ function hostV1(client: any): Host {
+ 
+@@ -339,18 +388,67 @@ function alive(pid: number) {
+   }
+ }
+ 
++type Lock = { pid?: number; start?: string }
++
++/** Field 22 of /proc/<pid>/stat: process start time. Guards against PID reuse. */
++function procStart(pid: number): string | undefined {
++  try {
++    const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
++    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19]
++  } catch {
++    return undefined
++  }
++}
++
++function isOpencode(pid: number): boolean {
++  try {
++    const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").filter(Boolean)
++    if (argv.some((arg) => arg.split("/").pop() === "opencode")) return true
++    return readFileSync(`/proc/${pid}/comm`, "utf8").trim() === "opencode"
++  } catch {
++    return false
++  }
++}
++
++function readLock(path: string): Lock {
++  try {
++    const raw = readFileSync(path, "utf8").trim()
++    if (raw.startsWith("{")) {
++      const value = JSON.parse(raw) as Lock
++      const pid = Number(value.pid)
++      return { pid: pid || undefined, start: typeof value.start === "string" ? value.start : undefined }
++    }
++    const pid = Number(raw) // legacy PID-only lock
++    return { pid: pid || undefined }
++  } catch {
++    return {}
++  }
++}
++
++function lockHeld(lock: Lock): boolean {
++  if (!lock.pid || !alive(lock.pid)) return false
++  const start = procStart(lock.pid)
++  // No /proc: fall back to the live PID. A PID file alone cannot detect reuse.
++  if (start === undefined) return true
++  if (lock.start) return start === lock.start
++  // Legacy lock: after a restart the PID can belong to an unrelated process
++  // (observed: the workspace watcher), so only trust a real opencode process.
++  return isOpencode(lock.pid)
++}
++
+ /** One poller per API key across processes: a newer poll replaces an older one (HTTP 409). */
+ function acquireLock(path: string): boolean {
+   for (let attempt = 0; attempt < 2; attempt++) {
+     try {
+-      writeFileSync(path, String(process.pid), { flag: "wx", mode: 0o600 })
++      const start = procStart(process.pid)
++      writeFileSync(path, JSON.stringify({ pid: process.pid, start }), { flag: "wx", mode: 0o600 })
+       return true
+     } catch (e: any) {
+       if (e?.code !== "EEXIST") throw e
+-      const pid = Number(readFileSync(path, "utf8").trim())
+-      if (pid === process.pid) return true
+-      if (pid && alive(pid)) return false
+-      unlinkSync(path) // stale lock from a dead process
++      const lock = readLock(path)
++      if (lock.pid === process.pid) return true
++      if (lockHeld(lock)) return false
++      unlinkSync(path) // stale lock from a dead process or a reused PID
+     }
+   }
+   return false
+@@ -367,7 +465,14 @@ function hostV1(client: any): Host {
+   return {
+     multiProject: false,
+     log(level, message, extra) {
+-      // Never log message text or the API key.
++      // Never log message text or the API key. Mirror to the process log —
++      // the app.log sink is not persisted (2026-12-10 incident).
++      if (level !== "debug") {
++        const line = `[whatsapp-agent] ${message}${extra ? " " + JSON.stringify(extra) : ""}`
++        if (level === "error") console.error(line)
++        else if (level === "warn") console.warn(line)
++        else console.log(line)
++      }
+       void client.app?.log?.({ body: { service: "whatsapp-agent", level, message, extra } })?.catch?.(() => {})
+     },
+     async getSession(id) {
+@@ -387,6 +492,31 @@ function hostV1(client: any): Host {
        const res = await client.session.promptAsync({ path: { id: sessionID }, body })
        return res?.error ? clip(JSON.stringify(res.error), 300) : undefined
      },
@@ -102,19 +204,55 @@ index faac4a7..dfa43f1 100644
      async listModels() {
        const providers: any[] = (await client.config.providers())?.data?.providers ?? []
        return providers.flatMap((p) =>
-@@ -517,6 +589,8 @@ class V2Registry {
+@@ -517,12 +647,27 @@ class V2Registry {
          })
        case "permission.replied":
          return bridge.onPermissionReplied(d.requestID)
++      case "session.inbox.delivered":
++      case "session.step.started":
++        return bridge.syncPromptDelivery(d.sessionID)
 +      case "session.execution.started":
 +        return bridge.onExecutionStarted(d.sessionID)
++      case "session.reasoning.started":
++        return bridge.onProgress(d.sessionID, "thinking")
++      case "session.tool.input.started":
++        return bridge.onProgress(d.sessionID, "working", d.name, d.id)
++      case "session.text.started":
++        return bridge.onProgress(d.sessionID, "writing")
++      case "session.text.delta":
++        return bridge.onProgress(d.sessionID, "writing", d.delta)
++      case "session.step.first-token":
++        return bridge.onFirstToken(d.sessionID)
        case "session.execution.succeeded":
-         return bridge.onIdle(d.sessionID)
+-        return bridge.onIdle(d.sessionID)
++        return bridge.onIdle(d.sessionID, undefined, millis(event.created) || undefined)
        case "session.execution.failed":
-@@ -641,6 +715,110 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
+-        return bridge.onIdle(d.sessionID, `${d.error?.type ?? "error"}: ${clip(String(d.error?.message ?? ""), 500)}`)
++        return bridge.onIdle(d.sessionID, `${d.error?.type ?? "error"}: ${clip(String(d.error?.message ?? ""), 500)}`, millis(event.created) || undefined)
+       case "session.execution.interrupted":
+-        return bridge.onIdle(d.sessionID, `interrupted (${d.reason ?? "unknown"})`)
++        return bridge.onIdle(d.sessionID, `interrupted (${d.reason ?? "unknown"})`, millis(event.created) || undefined)
+       case "form.created":
+         return this.onForm(bridge, d.form, directory)
+       case "form.replied":
+@@ -633,14 +778,122 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
+       const page = await reg.any().session.list({ limit: 30 })
+       return (page?.data ?? []).map(ref).filter(Boolean) as SessionRef[]
+     },
+-    async prompt(sessionID, text) {
++    async prompt(sessionID, text, _model, inputID) {
+       try {
+-        await reg.any().session.prompt({ sessionID, text })
++        await reg.any().session.prompt({ sessionID, id: inputID, text, delivery: "queue" })
+         return undefined
+       } catch (e) {
          return clip(String(e), 300)
        }
      },
++    async promptStartedAt(sessionID, inputID) {
++      const messages: any[] = (await reg.any().session.context({ sessionID })) ?? []
++      return millis(messages.find((message) => message?.id === inputID && message.type === "user")?.time?.created)
++    },
 +    async command(sessionID, name, text) {
 +      await reg.any().session.command({ sessionID, name, text })
 +    },
@@ -222,17 +360,180 @@ index faac4a7..dfa43f1 100644
      async listModels(directory) {
        const res = await reg.at(directory).model.list({ types: ["chat"] })
        return ((res?.data ?? []) as any[])
-@@ -801,7 +979,7 @@ class Bridge {
+@@ -670,10 +923,33 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
+     async abort(sessionID) {
+       await reg.any().session.interrupt({ sessionID })
+     },
+-    async finalReply(sessionID, since) {
++    async progressSnapshot(sessionID, since) {
++      const messages: any[] = await reg.any().session.context({ sessionID })
++      const parts = (messages ?? [])
++        .filter((m) => m?.type === "assistant" && millis(m.time?.created) >= since)
++        .flatMap((m) => m.content ?? [])
++      const last = parts.findLast((p) => p.type === "text" || p.type === "reasoning" || p.type === "tool")
++      if (!last) return
++      const latestText = parts.findLast((p) => p.type === "text" && typeof p.text === "string" && p.text.trim())
++      const tools = new Map<string, string>()
++      for (const part of parts) {
++        if (part.type === "tool" && typeof part.id === "string" && typeof part.name === "string") {
++          tools.set(part.id, part.name)
++        }
++      }
++      return {
++        tools,
++        phase: last.type === "text" ? "writing" : last.type === "reasoning" ? "thinking" : "working",
++        draft: latestText ? clip(latestText.text, 1400) : "",
++      }
++    },
++    async finalReply(sessionID, since, until = Infinity) {
+       const messages: any[] = (await reg.any().session.context({ sessionID })) ?? []
+       const last = messages
+-        .filter((m) => m?.type === "assistant" && millis(m.time?.created) >= since - 2000)
++        .filter((m) => {
++          const created = millis(m?.time?.created)
++          return m?.type === "assistant" && created >= since && created <= until
++        })
+         .sort((a, b) => millis(a.time.created) - millis(b.time.created))
+         .at(-1)
+       const text = (last?.content ?? [])
+@@ -736,17 +1012,20 @@ class WhatsApp {
+   }
+ 
+   /** Mark read (optionally with typing). 403 means the sender is not the agent's creator. */
+-  async markRead(messageId: string, typing = false, wait = true) {
++  async markRead(messageId: string, typing = false, wait = true, progress?: string, firstPreview = false) {
+     const gap = this.lastStatus + this.interval - Date.now()
+-    if (gap > 0) {
++    // The relay's progress extension allows one immediate preview rather than
++    // waiting for the next regular status refresh on a short answer.
++    if (gap > 0 && !firstPreview) {
+       if (!wait) return 0
+       await sleep(gap)
+     }
+     this.lastStatus = Date.now()
+     const body: any = { messaging_product: "whatsapp", status: "read", message_id: messageId }
+     if (typing) body.typing_indicator = { type: "text" }
++    if (progress) body.opengitcode_progress = progress
+     try {
+-      return (await this.call("POST", "/statuses", body)).status
++      return (await this.call("POST", "/statuses", body, progress ? AbortSignal.timeout(5000) : undefined)).status
+     } catch {
+       return 0
+     }
+@@ -768,7 +1047,7 @@ class WhatsApp {
+       this.lastSend = Date.now()
+       let res
+       try {
+-        res = await this.call("POST", "/messages", body)
++        res = await this.call("POST", "/messages", body, AbortSignal.timeout(15_000))
+       } catch (e) {
+         // Connection reset / timeout: unknown whether it was sent; don't risk a duplicate.
+         this.log("warn", "send failed (network); not retrying", { error: String(e) })
+@@ -793,6 +1072,44 @@ class WhatsApp {
+ 
+ // ---------------------------------------------------------------- bridge
+ 
++// Placeholder cycle: dots are appended after the label chip, one more per edit.
++const PROGRESS_SPINNER = ["", " •", " • •", " • • •"]
++const PROGRESS_INTERVAL_MS = 5500
++
++function toolLabel(name: string) {
++  if (name === "bash") return "Shell"
++  if (name === "apply_patch") return "Patch"
++  return name.replace(/^functions\./, "").split(/[-_.]+/).map((word) => word.charAt(0).toUpperCase() + word.slice(1)).join(" ")
++}
++
++type TurnProgress = {
++  phase: "thinking" | "working" | "writing"
++  draft: string
++  draftPending?: boolean
++  tools: Map<string, string>
++  frame: number
++  checkedAt: number
++  eventAt?: number
++  probeUntil?: number
++  previewSent?: boolean
++  sentAt: number
++  sentText?: string
++  request?: Promise<void>
++  sending?: Promise<number>
++}
++
++type AwaitedReply = {
++  since: number
++  wamid: string
++  inputID?: string
++  delivered?: boolean
++  deliveryCheck?: Promise<boolean>
++  finishing?: boolean
++  expires?: number
++  progress?: TurnProgress
++  queue?: AwaitedReply[]
++}
++
+ class Bridge {
+   private abort = new AbortController()
+   private state: State
+@@ -801,7 +1118,7 @@ class Bridge {
    private wamidByRequest = new Map<string, string>()
    private questionsById = new Map<string, QuestionState>()
    private questionsByWamid = new Map<string, QuestionState>()
 -  private awaiting = new Map<string, { since: number; wamid: string }>()
-+  private awaiting = new Map<string, { since: number; wamid: string; expires?: number }>()
++  private awaiting = new Map<string, AwaitedReply>()
    private typing = new Map<string, ReturnType<typeof setInterval>>()
    private lastList: string[] = []
    private lastProjects: string[] = []
-@@ -995,7 +1173,10 @@ class Bridge {
-
+@@ -858,7 +1175,7 @@ class Bridge {
+ 
+   private releaseLock() {
+     try {
+-      if (Number(readFileSync(this.lockPath, "utf8").trim()) === process.pid) unlinkSync(this.lockPath)
++      if (readLock(this.lockPath).pid === process.pid) unlinkSync(this.lockPath)
+     } catch {}
+   }
+ 
+@@ -877,6 +1194,9 @@ class Bridge {
+   private async run() {
+     let backoff = 0
+-    this.log("info", "polling WhatsApp Agent Platform", { directory: this.directory })
++    this.log("info", "polling WhatsApp Agent Platform", {
++      directory: this.directory,
++      promptDelivery: this.host.multiProject ? "queue" : "direct",
++    })
+     while (!this.stopped) {
+       const started = Date.now()
+       let res
+@@ -895,8 +1215,14 @@ class Bridge {
+       } else if (res.status === 204) {
+         backoff = 0 // nothing new; re-poll with the same offset
+       } else if (res.status === 409) {
+-        this.log("warn", "another poller replaced this one (409); stopping")
+-        break
++        // A newer poll replaced ours: a second bridge, or a request the relay
++        // replayed across a restart. The relay keeps one live poll per agent,
++        // so resume shortly instead of dying - otherwise the channel stays
++        // silent until the whole workspace restarts.
++        backoff = 0
++        this.log("info", "a newer poll replaced this one (409); resuming")
++        await sleep(10_000 + Math.floor(Math.random() * 5_000), this.abort.signal)
++        continue
+       } else if (res.status === 401 || (res.status === 400 && res.json?.error?.code === 100)) {
+         this.log("error", "WhatsApp API key rejected; regenerate it in Chat info > API key")
+         break
+@@ -967,8 +1293,9 @@ class Bridge {
+     const question = text && !isCommand && !approval && !quotedPermission ? (quotedQuestion ?? this.latestQuestion()) : undefined
+     const isPrompt = !!text && !approval && !question && !isCommand
+ 
+-    // The read receipt doubles as the typing indicator for prompts (statuses are rate limited).
+-    if (!(await this.verifySender(m, isPrompt))) return
++    // In V2, the prompt may sit in the inbox while an earlier turn is active.
++    // A read receipt must not replace that turn's progress message.
++    if (!(await this.verifySender(m, isPrompt && !this.host.multiProject))) return
+     if (m.type !== "text") return void (await this.say("Only text messages are supported for now.", m.id))
+     if (!text) return
+     if (approval) return this.answer(quotedPermission ?? [...this.pendingByWamid.values()].at(-1)!, approval)
+@@ -995,7 +1322,10 @@ class Bridge {
+ 
    private setCurrent(id: string | undefined) {
      if (id) this.state.sessions[this.key] = id
 -    else delete this.state.sessions[this.key]
@@ -242,11 +543,11 @@ index faac4a7..dfa43f1 100644
 +    }
      this.save()
    }
-
-@@ -1049,6 +1230,10 @@ class Bridge {
+ 
+@@ -1049,6 +1379,10 @@ class Bridge {
      return created.id
    }
-
+ 
 +  private async commandDirectory(sessionID = this.current()) {
 +    return (sessionID ? (await this.host.getSession(sessionID))?.directory : undefined) ?? this.cwd()
 +  }
@@ -254,21 +555,207 @@ index faac4a7..dfa43f1 100644
    private async prompt(text: string, m: WaMessage) {
      let sessionID: string
      try {
-@@ -1057,7 +1242,7 @@ class Bridge {
+@@ -1057,28 +1391,184 @@ class Bridge {
        await this.say(`⚠️ ${String(e)}`, m.id)
        return
      }
 -    if (!this.awaiting.has(sessionID)) this.awaiting.set(sessionID, { since: Date.now(), wamid: m.id })
-+    if (!this.waitingForReply(sessionID)) this.awaiting.set(sessionID, { since: Date.now(), wamid: m.id })
-     const error = await this.host.prompt(sessionID, text, this.state.models[sessionID])
+-    const error = await this.host.prompt(sessionID, text, this.state.models[sessionID])
++    const wait: AwaitedReply = {
++      since: Date.now(),
++      wamid: m.id,
++      inputID: this.host.multiProject ? `msg_${crypto.randomUUID().replaceAll("-", "")}` : undefined,
++    }
++    const pending = this.waitingForReply(sessionID)
++    if (pending) (pending.queue ??= []).push(wait)
++    else this.awaiting.set(sessionID, wait)
++    const error = await this.host.prompt(sessionID, text, this.state.models[sessionID], wait.inputID)
      if (error) {
-       this.awaiting.delete(sessionID)
-@@ -1099,10 +1284,25 @@ class Bridge {
+-      this.awaiting.delete(sessionID)
++      const current = this.waitingForReply(sessionID)
++      if (current === wait) this.advanceReply(sessionID, wait)
++      else if (current?.queue) current.queue = current.queue.filter((queued) => queued !== wait)
+       await this.say(`⚠️ opencode rejected the prompt: ${error}`, m.id)
+       return
+     }
+-    this.startTyping(sessionID, m.id, false) // verifySender already showed the indicator
++    if (this.waitingForReply(sessionID) === wait && !this.typing.has(sessionID)) {
++      this.startTyping(sessionID, wait.wamid, false)
++    }
++  }
++
++  private async onPromptDelivered(sessionID: string, inputID: string, at: number) {
++    const current = this.waitingForReply(sessionID)
++    const wait = current?.inputID === inputID ? current : current?.queue?.find((queued) => queued.inputID === inputID)
++    if (!current || !wait) return
++    if (!wait.delivered) {
++      wait.delivered = true
++      wait.since = Math.max(wait.since, at)
++    }
++    if (wait === current) {
++      if (!this.typing.has(sessionID)) this.startTyping(sessionID, wait.wamid, false)
++    } else if (current.delivered && current.queue?.[0] === wait) {
++      // OpenCode can deliver the next queued prompt without going idle.
++      // The new user message is the boundary for the previous final reply.
++      await this.finishReply(sessionID, current, undefined, wait.since - 1)
++    }
++  }
++
++  private async confirmPromptDelivery(sessionID: string, wait: AwaitedReply, until = Infinity): Promise<boolean> {
++    const candidate = wait.delivered ? wait.queue?.[0] : wait
++    const inputID = candidate?.inputID
++    if (!candidate || !inputID || wait.finishing) return true
++    wait.deliveryCheck ??= Promise.race([
++      candidate.delivered ? Promise.resolve(candidate.since) : this.host.promptStartedAt?.(sessionID, inputID).catch(() => undefined),
++      sleep(3000).then(() => undefined),
++    ]).then(async (at) => {
++      if (at && at <= until) await this.onPromptDelivered(sessionID, inputID, at)
++      return at !== undefined
++    }).finally(() => { wait.deliveryCheck = undefined })
++    return wait.deliveryCheck
+   }
+ 
+   private startTyping(sessionID: string, wamid: string, now = true) {
++    const wait = this.waitingForReply(sessionID)
++    if (!wait || wait.wamid !== wamid || wait.finishing) return
+     this.stopTyping(sessionID)
+-    if (now) void this.wa.markRead(wamid, true, false)
++    if (this.host.multiProject) {
++      wait.progress ??= { phase: "working", draft: "", tools: new Map(), frame: 0, checkedAt: 0, sentAt: 0 }
++    } else if (now) {
++      void this.wa.markRead(wamid, true, false)
++    }
+     // The indicator lasts 25s; refresh while waiting, but not over a pending permission prompt.
+     const t = setInterval(() => {
+-      if (!this.awaiting.has(sessionID)) return this.stopTyping(sessionID)
++      if (this.waitingForReply(sessionID) !== wait) return this.stopTyping(sessionID)
++      if (wait.inputID && !wait.delivered) return void this.confirmPromptDelivery(sessionID, wait)
+       if (this.pendingByWamid.size || this.questionsById.size) return // waiting on you, not the model
++      if (wait.progress) return this.sendProgress(sessionID, wamid, wait.since, wait.progress)
+       void this.wa.markRead(wamid, true, false)
+-    }, 22000)
++    }, wait.progress ? 1000 : 22000)
+     this.typing.set(sessionID, t)
+   }
+ 
++  private sendProgress(sessionID: string, wamid: string, since: number, progress: TurnProgress) {
++    if (progress.request) return
++    const now = Date.now()
++    const previewReady = !progress.previewSent && progress.phase === "writing" && progress.draft.trim()
++    const interval = !progress.previewSent && (progress.probeUntil ?? 0) > now ? 2000 : PROGRESS_INTERVAL_MS
++    if (!previewReady && now - progress.checkedAt < interval) return
++    progress.checkedAt = now
++    progress.request = this.refreshProgress(sessionID, wamid, since, progress)
++      .catch(() => {})
++      .finally(() => {
++        progress.request = undefined
++        progress.sending = undefined
++      })
++  }
++
++  private async refreshProgress(sessionID: string, wamid: string, since: number, progress: TurnProgress) {
++    const probing = !progress.previewSent && (progress.probeUntil ?? 0) > Date.now()
++    const hasLiveDraft = progress.phase === "writing" && progress.draft && progress.eventAt
++    if ((probing && !hasLiveDraft) || !progress.eventAt || Date.now() - progress.eventAt >= PROGRESS_INTERVAL_MS) {
++      const eventAt = progress.eventAt
++      // Bound the snapshot: a stalled context call must not wedge
++      // progress.request forever (the placeholder would freeze mid-turn).
++      const snapshot = await Promise.race([
++        this.host.progressSnapshot?.(sessionID, since).catch(() => undefined),
++        sleep(8_000).then(() => undefined),
++      ])
++      if (snapshot && eventAt === progress.eventAt) {
++        for (const [id, name] of snapshot.tools) progress.tools.set(id, name)
++        progress.phase = snapshot.phase
++        // Keep the last text when the snapshot has none (tool phase) — the
++        // preview must survive into tool gaps, and context is the fallback
++        // source when delta events are not delivered.
++        if (snapshot.draft) progress.draft = snapshot.draft
++      }
++    }
++    const wait = this.waitingForReply(sessionID)
++    if (wait?.progress !== progress) return
++    if (wait.queue?.[0]?.inputID) {
++      // A text event can belong to the next prompt before delivery is reported.
++      // Check the boundary before editing the old prompt's message.
++      if (!(await this.confirmPromptDelivery(sessionID, wait)) ||
++        this.waitingForReply(sessionID)?.progress !== progress) return
++    }
++    // WhatsApp renders single underscores as italics; double them for literal text, and mute the usage line.
++    const muted = (line: string) => `_${line.replace(/_/g, "__")}_`
++    const tools = [...new Set([...progress.tools.values()].map(toolLabel))].filter(Boolean)
++    const usage = tools.length ? `\`${`Used ${progress.tools.size} ${tools.join(", ")}`.replace(/_/g, "__")}\` ` : ""
++    const writing = progress.phase === "writing"
++    const label = { thinking: "Thinking", working: "Working", writing: "Writing reply" }[progress.phase]
++    const dots = writing ? "…" : PROGRESS_SPINNER[progress.frame]
++    const phase = `\`✨ ${label}${dots}\``
++    // The preview renders whenever there is a last text — working/thinking
++    // phases keep it below the chip instead of hiding it (user-visible gap).
++    const preview = progress.draft.trim() ? toWhatsApp(progress.draft).trim() : ""
++    const firstPreview = !!preview && !progress.previewSent
++    const text = [usage ? `${phase}\n${usage}` : phase, preview].filter(Boolean).join("\n\n")
++    if (!firstPreview && text === progress.sentText && Date.now() - progress.sentAt < 21_000) return
++    progress.sending = this.wa.markRead(wamid, true, false, text, firstPreview)
++    const status = await progress.sending
++    if (status === 200) {
++      if (firstPreview) progress.previewSent = true
++      progress.sentText = text
++      progress.sentAt = Date.now()
++      progress.frame = (progress.frame + 1) % PROGRESS_SPINNER.length
++    }
++  }
++
++  onProgress(sessionID: string | undefined, phase: TurnProgress["phase"], value?: unknown, toolId?: unknown) {
++    if (!sessionID) return
++    const wait = this.waitingForReply(sessionID)
++    if (!wait?.progress || (wait.inputID && !wait.delivered)) return
++    const progress = wait.progress
++    progress.eventAt = Date.now()
++    progress.phase = phase
++    if (phase === "working" && typeof value === "string" && typeof toolId === "string") {
++      progress.tools.set(toolId, value)
++    }
++    // The draft persists across tool/reasoning phases (last text wins) —
++    // wiping it here made the preview invisible in tool-heavy turns, where
++    // the next tool event lands within a second of the text ending. A new
++    // text part swaps the draft only when its first delta lands, so the old
++    // text stays visible until there is a new one.
++    if (phase === "writing") {
++      if (value === undefined) progress.draftPending = true
++      else if (typeof value === "string") {
++        if (progress.draftPending) {
++          progress.draft = value
++          progress.draftPending = false
++        } else if (progress.draft.length < 1400) {
++          progress.draft = clip(progress.draft + value, 1400)
++        }
++        if (progress.draft.length >= 24 && !progress.previewSent) {
++          this.sendProgress(sessionID, wait.wamid, wait.since, progress)
++        }
++      }
++    }
++  }
++
++  onFirstToken(sessionID: string | undefined) {
++    if (!sessionID) return
++    const wait = this.waitingForReply(sessionID)
++    if (wait?.inputID && !wait.delivered) return
++    const progress = wait?.progress
++    if (progress && !progress.previewSent) progress.probeUntil = Date.now() + 8000
++  }
++
+   private stopTyping(sessionID: string) {
+     const t = this.typing.get(sessionID)
+     if (t) clearInterval(t)
+@@ -1099,23 +1589,86 @@ class Bridge {
      return id
    }
-
+ 
+-  /** A turn ended. `hint` describes a failure/interruption reported by the event itself (V2). */
+-  async onIdle(sessionID: string | undefined, hint?: string) {
+-    if (!sessionID) return
 +  private waitingForReply(sessionID: string) {
-+    const wait = this.awaiting.get(sessionID)
+     const wait = this.awaiting.get(sessionID)
 +    if (wait?.expires && wait.expires <= Date.now()) {
 +      this.awaiting.delete(sessionID)
 +      return undefined
@@ -279,20 +766,97 @@ index faac4a7..dfa43f1 100644
 +  onExecutionStarted(sessionID: string | undefined) {
 +    if (!sessionID) return
 +    const wait = this.waitingForReply(sessionID)
-+    if (wait) delete wait.expires
+     if (!wait) return
+-    this.awaiting.delete(sessionID)
++    delete wait.expires
++    if (!this.typing.has(sessionID)) this.startTyping(sessionID, wait.wamid, false)
 +  }
 +
-   /** A turn ended. `hint` describes a failure/interruption reported by the event itself (V2). */
-   async onIdle(sessionID: string | undefined, hint?: string) {
-     if (!sessionID) return
--    const wait = this.awaiting.get(sessionID)
++  async syncPromptDelivery(sessionID: string | undefined) {
++    if (!sessionID) return
 +    const wait = this.waitingForReply(sessionID)
-     if (!wait) return
-     this.awaiting.delete(sessionID)
++    if (wait) await this.confirmPromptDelivery(sessionID, wait)
++  }
++
++  private advanceReply(sessionID: string, wait: AwaitedReply) {
++    if (this.awaiting.get(sessionID) !== wait) return
      this.stopTyping(sessionID)
-@@ -1325,9 +1525,25 @@ class Bridge {
+-    const reply = await this.host.finalReply(sessionID, wait.since)
+-    let text = reply.text
+-    const err = reply.error ?? hint
+-    if (err) text = `${text ? text + "\n\n" : ""}⚠️ ${err}`
+-    if (!text) text = "✅ Done (no text reply)."
+-    await this.sendLong(text, wait.wamid)
++    const next = wait.queue?.shift()
++    if (!next) {
++      this.awaiting.delete(sessionID)
++      return
++    }
++    next.queue = wait.queue
++    this.awaiting.set(sessionID, next)
++    this.startTyping(sessionID, next.wamid)
++  }
++
++  /** A turn ended. `hint` describes a failure/interruption reported by the event itself (V2). */
++  async onIdle(sessionID: string | undefined, hint?: string, until?: number) {
++    if (!sessionID) return
++    let wait = this.waitingForReply(sessionID)
++    while (wait && !wait.finishing) {
++      const wasDelivered = wait.delivered
++      await this.confirmPromptDelivery(sessionID, wait, until)
++      const current = this.waitingForReply(sessionID)
++      if (current !== wait) {
++        wait = current
++        continue
++      }
++      if (wait.inputID && (!wait.delivered || (until !== undefined && wait.since > until))) return
++      if (!wasDelivered && wait.delivered && wait.queue?.[0]?.inputID) continue
++      await this.finishReply(sessionID, wait, hint, until)
++      return
++    }
++  }
++
++  private async finishReply(sessionID: string, wait: AwaitedReply, hint?: string, until?: number) {
++    if (wait.finishing || this.waitingForReply(sessionID) !== wait) return
++    wait.finishing = true
++    this.stopTyping(sessionID)
++    const sending = wait.progress?.sending
++    wait.progress = undefined // A snapshot already in flight must not send after the final reply.
++    try {
++      await sending
++      // Bound the session-context lookup so a stalled call cannot block the queue.
++      const reply = await Promise.race([
++        this.host.finalReply(sessionID, wait.since, until).catch((e) => ({ text: "", error: String(e) })),
++        sleep(20_000).then(() => ({ text: "", error: "reply lookup timed out" })),
++      ])
++      let text = reply.text
++      const err = reply.error ?? hint
++      if (err) text = `${text ? text + "\n\n" : ""}⚠️ ${err}`
++      if (!text) text = "✅ Done (no text reply)."
++      await this.sendLong(text, wait.wamid, "✨ ")
++    } finally {
++      this.advanceReply(sessionID, wait)
++    }
+   }
+ 
+   /** Markdown -> WhatsApp, split under the size cap, at most MAX_CHUNKS messages; the first quotes `quote`. */
+-  private async sendLong(text: string, quote?: string) {
++  private async sendLong(text: string, quote?: string, prefix?: string) {
+     let parts = chunk(toWhatsApp(text))
+     if (parts.length > MAX_CHUNKS) {
+       parts = parts.slice(0, MAX_CHUNKS)
+@@ -1123,7 +1676,7 @@ class Bridge {
+     }
+     for (let i = 0; i < parts.length; i++) {
+       const suffix = parts.length > 1 ? `\n(${i + 1}/${parts.length})` : ""
+-      await this.say(parts[i] + suffix, i === 0 ? quote : undefined)
++      await this.say((prefix ?? "") + parts[i] + suffix, i === 0 ? quote : undefined)
+     }
+   }
+ 
+@@ -1325,9 +1878,25 @@ class Bridge {
    // ------------------------------------------------------------ commands
-
+ 
    private async command(text: string, m: WaMessage) {
 -    const [cmd, ...rest] = text.split(/\s+/)
 -    const arg = rest.join(" ").trim()
@@ -319,7 +883,7 @@ index faac4a7..dfa43f1 100644
        case "/new": {
          const created = await this.host.createSession(arg || "WhatsApp", this.cwd())
          if (!created) return void (await this.say("⚠️ Could not create a session.", m.id))
-@@ -1378,6 +1594,22 @@ class Bridge {
+@@ -1378,6 +1947,22 @@ class Bridge {
          return this.models(arg, m)
        case "/model":
          return this.model(arg, m)
@@ -342,7 +906,7 @@ index faac4a7..dfa43f1 100644
        case "/stop": {
          const id = this.current()
          if (!id) return void (await this.say("No active session.", m.id))
-@@ -1399,27 +1631,94 @@ class Bridge {
+@@ -1399,27 +1984,96 @@ class Bridge {
            m.id,
          ))
        }
@@ -401,7 +965,9 @@ index faac4a7..dfa43f1 100644
 +      // Some registered operations do not start a turn. Do not associate
 +      // unrelated future replies with a command that never started one.
 +      const wait = { since, wamid: m.id, expires: since + 60_000 }
-+      if (!this.waitingForReply(sessionID)) this.awaiting.set(sessionID, wait)
++      const pending = this.waitingForReply(sessionID)
++      if (pending) (pending.queue ??= []).push(wait)
++      else this.awaiting.set(sessionID, wait)
 +      // V1 waits for the turn, and a registered executor can take time on V2.
 +      // Keep polling WhatsApp so the user can answer approvals or stop the turn.
 +      void this.host.command(sessionID, name, arg).catch(async (e) => {
@@ -454,13 +1020,23 @@ index faac4a7..dfa43f1 100644
 +    ))
 +  }
  }
-
+ 
  // ---------------------------------------------------------------- plugin entrypoints
-@@ -1503,6 +1802,7 @@ const server: PluginV1 = async (input, options) => {
+@@ -1503,9 +2157,17 @@ const server: PluginV1 = async (input, options) => {
  const V2_EVENTS = [
    "permission.asked",
    "permission.replied",
++  "session.inbox.delivered",
 +  "session.execution.started",
    "session.execution.succeeded",
    "session.execution.failed",
    "session.execution.interrupted",
++  "session.reasoning.started",
++  "session.step.started",
++  "session.tool.input.started",
++  "session.text.started",
++  "session.text.delta",
++  "session.step.first-token",
+ ]
+ const V2_FORM_EVENTS = ["form.created", "form.replied", "form.cancelled"]
+ 
