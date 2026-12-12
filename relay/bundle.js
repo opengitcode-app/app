@@ -145753,27 +145753,28 @@ This page refreshes every 15 s for a fresh QR.</p>
     if (current) await this.deleteTypingMessage(current);
   }
   async deleteTypingMessage(current) {
-    if (this.connection !== "open" || !this.sock) return false;
+    if (this.connection !== "open" || !this.sock) return null;
     try {
-      await this.sock.sendMessage(current.jid, { delete: current.key });
-      return true;
+      const sent = await this.sock.sendMessage(current.jid, { delete: current.key });
+      return sent?.key?.id ?? null;
     } catch {
       this.log("typing.cleanup_failed", {});
-      return false;
+      return null;
     }
   }
   /** Delete the leftover status message, then delete its tombstone so the thread shows only the reply. */
   async removeTypingPlaceholder(current) {
-    if (!await this.deleteTypingMessage(current)) return;
+    const revokeId = await this.deleteTypingMessage(current);
+    if (!revokeId) return;
     await this.ctx.storage.delete("typingPlaceholder");
-    const tombstone = {
+    const stub = {
       jid: current.jid,
-      messageId: current.messageId,
-      key: { remoteJid: current.jid, id: current.messageId, fromMe: true },
+      messageId: revokeId,
+      key: { remoteJid: current.jid, id: revokeId, fromMe: true },
       at: Date.now(),
       text: ""
     };
-    if (await this.deleteTypingMessage(tombstone)) return;
+    if (await this.deleteTypingMessage(stub)) return;
     this.log("typing.tombstone_delete_failed", { jid: current.jid });
   }
   async expireTypingPlaceholder() {
