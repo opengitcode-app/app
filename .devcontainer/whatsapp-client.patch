@@ -1,5 +1,5 @@
 diff --git a/src/index.ts b/src/index.ts
-index faac4a7..cc90f92 100644
+index faac4a7..4b3ed8a 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -101,6 +101,41 @@ type ModelRef = { providerID: string; modelID: string; name?: string }
@@ -429,7 +429,7 @@ index faac4a7..cc90f92 100644
        } catch (e) {
          // Connection reset / timeout: unknown whether it was sent; don't risk a duplicate.
          this.log("warn", "send failed (network); not retrying", { error: String(e) })
-@@ -793,6 +1072,44 @@ class WhatsApp {
+@@ -793,6 +1072,45 @@ class WhatsApp {
  
  // ---------------------------------------------------------------- bridge
  
@@ -467,6 +467,7 @@ index faac4a7..cc90f92 100644
 +  deliveryCheck?: Promise<boolean>
 +  finishing?: boolean
 +  expires?: number
++  receivedAck?: boolean
 +  progress?: TurnProgress
 +  queue?: AwaitedReply[]
 +}
@@ -474,7 +475,7 @@ index faac4a7..cc90f92 100644
  class Bridge {
    private abort = new AbortController()
    private state: State
-@@ -801,7 +1118,7 @@ class Bridge {
+@@ -801,7 +1119,7 @@ class Bridge {
    private wamidByRequest = new Map<string, string>()
    private questionsById = new Map<string, QuestionState>()
    private questionsByWamid = new Map<string, QuestionState>()
@@ -483,7 +484,7 @@ index faac4a7..cc90f92 100644
    private typing = new Map<string, ReturnType<typeof setInterval>>()
    private lastList: string[] = []
    private lastProjects: string[] = []
-@@ -858,7 +1175,7 @@ class Bridge {
+@@ -858,7 +1176,7 @@ class Bridge {
  
    private releaseLock() {
      try {
@@ -492,7 +493,8 @@ index faac4a7..cc90f92 100644
      } catch {}
    }
  
-@@ -877,6 +1194,9 @@ class Bridge {
+@@ -876,7 +1194,10 @@ class Bridge {
+ 
    private async run() {
      let backoff = 0
 -    this.log("info", "polling WhatsApp Agent Platform", { directory: this.directory })
@@ -503,7 +505,7 @@ index faac4a7..cc90f92 100644
      while (!this.stopped) {
        const started = Date.now()
        let res
-@@ -895,8 +1215,14 @@ class Bridge {
+@@ -895,8 +1216,14 @@ class Bridge {
        } else if (res.status === 204) {
          backoff = 0 // nothing new; re-poll with the same offset
        } else if (res.status === 409) {
@@ -520,7 +522,7 @@ index faac4a7..cc90f92 100644
        } else if (res.status === 401 || (res.status === 400 && res.json?.error?.code === 100)) {
          this.log("error", "WhatsApp API key rejected; regenerate it in Chat info > API key")
          break
-@@ -967,8 +1293,9 @@ class Bridge {
+@@ -967,8 +1294,9 @@ class Bridge {
      const question = text && !isCommand && !approval && !quotedPermission ? (quotedQuestion ?? this.latestQuestion()) : undefined
      const isPrompt = !!text && !approval && !question && !isCommand
  
@@ -532,7 +534,7 @@ index faac4a7..cc90f92 100644
      if (m.type !== "text") return void (await this.say("Only text messages are supported for now.", m.id))
      if (!text) return
      if (approval) return this.answer(quotedPermission ?? [...this.pendingByWamid.values()].at(-1)!, approval)
-@@ -995,7 +1322,10 @@ class Bridge {
+@@ -995,7 +1323,10 @@ class Bridge {
  
    private setCurrent(id: string | undefined) {
      if (id) this.state.sessions[this.key] = id
@@ -544,7 +546,7 @@ index faac4a7..cc90f92 100644
      this.save()
    }
  
-@@ -1049,6 +1379,10 @@ class Bridge {
+@@ -1049,6 +1380,10 @@ class Bridge {
      return created.id
    }
  
@@ -555,7 +557,7 @@ index faac4a7..cc90f92 100644
    private async prompt(text: string, m: WaMessage) {
      let sessionID: string
      try {
-@@ -1057,28 +1391,184 @@ class Bridge {
+@@ -1057,28 +1392,190 @@ class Bridge {
        await this.say(`⚠️ ${String(e)}`, m.id)
        return
      }
@@ -622,6 +624,12 @@ index faac4a7..cc90f92 100644
 -    if (now) void this.wa.markRead(wamid, true, false)
 +    if (this.host.multiProject) {
 +      wait.progress ??= { phase: "working", draft: "", tools: new Map(), frame: 0, checkedAt: 0, sentAt: 0 }
++      // Ack receipt immediately; "Working" replaces it once delivery confirms.
++      // Without this the queue wait is silent in WhatsApp (observed ~20-50 s).
++      if (!wait.delivered && !wait.receivedAck) {
++        wait.receivedAck = true
++        void this.wa.markRead(wamid, true, false, "`Received`", true)
++      }
 +    } else if (now) {
 +      void this.wa.markRead(wamid, true, false)
 +    }
@@ -747,7 +755,7 @@ index faac4a7..cc90f92 100644
    private stopTyping(sessionID: string) {
      const t = this.typing.get(sessionID)
      if (t) clearInterval(t)
-@@ -1099,23 +1589,86 @@ class Bridge {
+@@ -1099,23 +1596,86 @@ class Bridge {
      return id
    }
  
@@ -780,13 +788,7 @@ index faac4a7..cc90f92 100644
 +
 +  private advanceReply(sessionID: string, wait: AwaitedReply) {
 +    if (this.awaiting.get(sessionID) !== wait) return
-     this.stopTyping(sessionID)
--    const reply = await this.host.finalReply(sessionID, wait.since)
--    let text = reply.text
--    const err = reply.error ?? hint
--    if (err) text = `${text ? text + "\n\n" : ""}⚠️ ${err}`
--    if (!text) text = "✅ Done (no text reply)."
--    await this.sendLong(text, wait.wamid)
++    this.stopTyping(sessionID)
 +    const next = wait.queue?.shift()
 +    if (!next) {
 +      this.awaiting.delete(sessionID)
@@ -819,7 +821,13 @@ index faac4a7..cc90f92 100644
 +  private async finishReply(sessionID: string, wait: AwaitedReply, hint?: string, until?: number) {
 +    if (wait.finishing || this.waitingForReply(sessionID) !== wait) return
 +    wait.finishing = true
-+    this.stopTyping(sessionID)
+     this.stopTyping(sessionID)
+-    const reply = await this.host.finalReply(sessionID, wait.since)
+-    let text = reply.text
+-    const err = reply.error ?? hint
+-    if (err) text = `${text ? text + "\n\n" : ""}⚠️ ${err}`
+-    if (!text) text = "✅ Done (no text reply)."
+-    await this.sendLong(text, wait.wamid)
 +    const sending = wait.progress?.sending
 +    wait.progress = undefined // A snapshot already in flight must not send after the final reply.
 +    try {
@@ -845,7 +853,7 @@ index faac4a7..cc90f92 100644
      let parts = chunk(toWhatsApp(text))
      if (parts.length > MAX_CHUNKS) {
        parts = parts.slice(0, MAX_CHUNKS)
-@@ -1123,7 +1676,7 @@ class Bridge {
+@@ -1123,7 +1683,7 @@ class Bridge {
      }
      for (let i = 0; i < parts.length; i++) {
        const suffix = parts.length > 1 ? `\n(${i + 1}/${parts.length})` : ""
@@ -854,7 +862,7 @@ index faac4a7..cc90f92 100644
      }
    }
  
-@@ -1325,9 +1878,25 @@ class Bridge {
+@@ -1325,9 +1885,25 @@ class Bridge {
    // ------------------------------------------------------------ commands
  
    private async command(text: string, m: WaMessage) {
@@ -883,7 +891,7 @@ index faac4a7..cc90f92 100644
        case "/new": {
          const created = await this.host.createSession(arg || "WhatsApp", this.cwd())
          if (!created) return void (await this.say("⚠️ Could not create a session.", m.id))
-@@ -1378,6 +1947,22 @@ class Bridge {
+@@ -1378,6 +1954,22 @@ class Bridge {
          return this.models(arg, m)
        case "/model":
          return this.model(arg, m)
@@ -906,7 +914,7 @@ index faac4a7..cc90f92 100644
        case "/stop": {
          const id = this.current()
          if (!id) return void (await this.say("No active session.", m.id))
-@@ -1399,27 +1984,96 @@ class Bridge {
+@@ -1399,27 +1991,96 @@ class Bridge {
            m.id,
          ))
        }
@@ -949,8 +957,8 @@ index faac4a7..cc90f92 100644
 +        }
 +        return this.runRegisteredCommand(cmd.slice(1), arg, m)
 +      }
-     }
-   }
++    }
++  }
 +
 +  private async runRegisteredCommand(name: string, arg: string, m: WaMessage) {
 +    try {
@@ -979,8 +987,8 @@ index faac4a7..cc90f92 100644
 +      }).catch(() => {})
 +    } catch (e) {
 +      await this.say(`/${name} could not run: ${clip(String(e), 350)}`, m.id)
-+    }
-+  }
+     }
+   }
 +
 +  private async help(m: WaMessage) {
 +    return void (await this.say(
@@ -1022,7 +1030,20 @@ index faac4a7..cc90f92 100644
  }
  
  // ---------------------------------------------------------------- plugin entrypoints
-@@ -1503,9 +2157,17 @@ const server: PluginV1 = async (input, options) => {
+@@ -1432,6 +2093,12 @@ function startBridge(host: Host, directory: string, raw: unknown) {
+   const g = globalThis as any
+   // One bridge per process: opencode creates a plugin instance per project location.
+   if (g[GLOBAL_KEY] && !g[GLOBAL_KEY].stopped) return undefined
++  // Only the dashboard server (started by start-opencode.sh with
++  // WHATSAPP_AGENT_BASE_URL in env) may own the bridge. The internal service
++  // server loads this plugin too; without this gate two instances race one
++  // feed and waits created by the non-owning instance never confirm
++  // delivery, wedging replies (observed live 2026-12-13).
++  if (!opts.baseUrl && !process.env.WHATSAPP_AGENT_BASE_URL) return undefined
+   const bridge = new Bridge(
+     host,
+     directory,
+@@ -1503,9 +2170,17 @@ const server: PluginV1 = async (input, options) => {
  const V2_EVENTS = [
    "permission.asked",
    "permission.replied",
