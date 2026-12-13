@@ -144872,6 +144872,25 @@ function shortRepo(name) {
 }
 __name(shortRepo, "shortRepo");
 var TYPING_PLACEHOLDER_TTL_MS = 6e5;
+var SENT_IDS_LIMIT = 500;
+var SEND_TIMEOUT_MS = 1e4;
+var SEND_TIMEOUT = new Error("send_timeout");
+function withTimeout(promise, ms) {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(SEND_TIMEOUT), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error) => {
+        clearTimeout(timer);
+        reject(error);
+      }
+    );
+  });
+}
+__name(withTimeout, "withTimeout");
 var WAKE_RETRY_MS = 1e4;
 var WAKE_DEADLINE_MS = 12e4;
 var AUTO_WAKE_PENDING_MS = 12e4;
@@ -144990,11 +145009,12 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   messages = [];
   creds = null;
   sentIds = /* @__PURE__ */ new Set();
+  pendingSendIds = /* @__PURE__ */ new Set();
   autoReply = false;
   linkSecret = "";
   wakePendingUntil = {};
   powerWork = Promise.resolve();
-  typingWork = Promise.resolve();
+  typingWork = /* @__PURE__ */ new Map();
   welcomeSending = false;
   agentChatName = "";
   agentChats = {};
@@ -145513,13 +145533,22 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   async rememberSent(id, jid, message) {
     await this.ctx.storage.transaction(async (txn) => {
       const sent = await txn.get("sentIds") ?? [];
-      const ids = [.../* @__PURE__ */ new Set([...sent, id])];
-      const expired = ids.splice(0, Math.max(0, ids.length - 500));
+      const ids = [...sent.filter((prior) => prior !== id), id];
+      const expired = ids.splice(0, Math.max(0, ids.length - SENT_IDS_LIMIT));
       if (expired.length) await txn.delete(expired.map((oldId) => `out:${oldId}`));
       await txn.put("sentIds", ids);
-      await txn.put(`out:${id}`, JSON.stringify({ jid, message }, BufferJSON.replacer));
+      if (message) await txn.put(`out:${id}`, JSON.stringify({ jid, message }, BufferJSON.replacer));
     });
-    if (this.sentIds.size > 500) this.sentIds.delete(this.sentIds.values().next().value);
+  }
+  settleSend(id) {
+    this.pendingSendIds.delete(id);
+    if (this.sentIds.delete(id)) this.sentIds.add(id);
+    if (this.sentIds.size <= SENT_IDS_LIMIT + this.pendingSendIds.size) return;
+    for (const prior of this.sentIds) {
+      if (this.pendingSendIds.has(prior)) continue;
+      this.sentIds.delete(prior);
+      break;
+    }
   }
   async getMessage(key) {
     if (!key.id || !key.fromMe || !key.remoteJid) return;
@@ -145739,7 +145768,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       for (const [key, entry] of Object.entries(this.binds)) {
         if (entry.welcomePending) await this.sendWelcome(key);
       }
-      await this.serializeTyping(() => this.expireTypingPlaceholder()).catch(() => void 0);
+      await this.expireTypingPlaceholder().catch(() => void 0);
       await this.noticeDown();
     } catch (error) {
       this.log("notice.error", String(error));
@@ -145986,10 +146015,22 @@ This page refreshes every 15 s for a fresh QR.</p>
 </body></html>`;
     return new Response(html, { headers: { "content-type": "text/html; charset=utf-8" } });
   }
-  /** Serialize progress messages and replies so a fast reply cannot overtake its status. */
-  serializeTyping(work) {
-    const run = this.typingWork.then(work, work);
-    this.typingWork = run.catch(() => void 0);
+  /** Serialize progress messages and replies per feed so a fast reply cannot overtake its status.
+   *  One chain per link: a slow WhatsApp edit on one feed must not delay every other feed (#9). */
+  serializeTyping(linkId, work) {
+    const started = Date.now();
+    const timed = /* @__PURE__ */ __name(async () => {
+      const result = await work();
+      const ms = Date.now() - started;
+      if (ms >= 1e3) console.log(JSON.stringify({ event: "wa_progress", action: "slow", link: linkId, ms }));
+      return result;
+    }, "timed");
+    const run = (this.typingWork.get(linkId) ?? Promise.resolve()).then(timed);
+    const tail = run.then(() => void 0, () => void 0);
+    this.typingWork.set(linkId, tail);
+    void tail.then(() => {
+      if (this.typingWork.get(linkId) === tail) this.typingWork.delete(linkId);
+    });
     return run;
   }
   async showTypingPlaceholder(linkId, jid, messageId, seq, progress) {
@@ -146044,13 +146085,13 @@ This page refreshes every 15 s for a fresh QR.</p>
   }
   async expireTypingPlaceholder() {
     await this.loadLinks();
-    for (const linkId of Object.keys(this.links)) {
+    await Promise.allSettled(Object.keys(this.links).map((linkId) => this.serializeTyping(linkId, async () => {
       const current = await this.ctx.storage.get(`tp:${linkId}`);
       if (current && Date.now() - current.at >= TYPING_PLACEHOLDER_TTL_MS) {
         await this.ctx.storage.delete(`tp:${linkId}`);
         await this.endTypingPlaceholder(current, "Progress expired.");
       }
-    }
+    })));
   }
   /**
    * Shared send path for /send and the Agent Platform messages endpoint. `waitOpenMs` bounds the
@@ -146074,16 +146115,34 @@ This page refreshes every 15 s for a fresh QR.</p>
     }
     const id = generateMessageIDV2(sock.user?.id);
     this.sentIds.add(id);
+    this.pendingSendIds.add(id);
+    const started = Date.now();
+    const sending = Promise.resolve().then(() => sock.sendMessage(jid, { text, ...edit ? { edit } : {} }, { messageId: id }));
     let result;
     try {
-      result = await sock.sendMessage(jid, { text, ...edit ? { edit } : {} }, { messageId: id });
+      result = await withTimeout(sending, SEND_TIMEOUT_MS);
     } catch (error) {
+      if (error === SEND_TIMEOUT) {
+        if (this.pendingSendIds.has(id)) {
+          await this.rememberSent(id, jid).catch((error2) => this.log("send.dedup_failed", String(error2)));
+        }
+        this.ctx.waitUntil(sending.then((late) => {
+          if (late?.message && this.pendingSendIds.has(id)) return this.rememberSent(id, jid, late.message);
+        }).catch((error2) => this.log("send.late_failed", String(error2))).finally(() => this.settleSend(id)));
+        this.log("send.timeout", { ms: Date.now() - started, edit: Boolean(edit) });
+        return { ok: false, status: 504, error: "send timed out" };
+      }
       this.sentIds.delete(id);
+      this.settleSend(id);
       return { ok: false, status: 500, error: String(error) };
     }
-    if (!result?.message) return { ok: false, status: 500, error: "missing message after send" };
-    await this.rememberSent(id, jid, result.message);
-    return { ok: true, jid, id };
+    try {
+      if (!result?.message) return { ok: false, status: 500, error: "missing message after send" };
+      if (this.pendingSendIds.has(id)) await this.rememberSent(id, jid, result.message);
+      return { ok: true, jid, id };
+    } finally {
+      this.settleSend(id);
+    }
   }
   /** Self identities as bare digits, for participant-id checks (manual §4). */
   selfDigits() {
@@ -146472,7 +146531,7 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
     if (!isGroupSend && participant !== self2.pn && participant !== self2.lid) {
       return agentError(403, 131005, "The recipient is not the agent's creator", "This relay delivers to the linked agent chat or its own self-chat");
     }
-    const result = await this.serializeTyping(async () => {
+    const result = await this.serializeTyping(linkId, async () => {
       const current = typeof replyTo === "string" ? await this.ctx.storage.get(`tp:${linkId}`).catch(() => void 0) : void 0;
       const matching = current?.messageId === replyTo ? current : void 0;
       if (typeof replyTo === "string" && !matching) {
@@ -146582,7 +146641,7 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
     const sock = this.sock;
     if (sock && this.connection === "open") {
       if (typing) {
-        await this.serializeTyping(() => this.showTypingPlaceholder(linkId, row.chat_jid, messageId, row.seq, progress)).catch(() => this.log("typing.placeholder_failed", {}));
+        await this.serializeTyping(linkId, () => this.showTypingPlaceholder(linkId, row.chat_jid, messageId, row.seq, progress)).catch(() => this.log("typing.placeholder_failed", {}));
       }
       this.ctx.waitUntil((async () => {
         try {
@@ -146668,6 +146727,7 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
     this.userLid = null;
     this.creds = null;
     this.sentIds.clear();
+    this.pendingSendIds.clear();
     this.messages = [];
     this.agentChatName = "";
     this.agentChats = {};
