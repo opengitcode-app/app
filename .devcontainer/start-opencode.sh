@@ -53,6 +53,8 @@ WA_CLIENT_SHA="f70b16d41055fece5f90b0ff8713f7a59aa1a598"
 WA_CLIENT_RAW="https://raw.githubusercontent.com/DanManN/opencode-whatsapp/${WA_CLIENT_SHA}"
 WA_CLIENT_REV="${WA_CLIENT_SHA}+correlation.25"
 WA_WATCH_INTERVAL="${WA_WATCH_INTERVAL:-60}"
+KEEPALIVE_PLUGIN_RAW="https://raw.githubusercontent.com/opengitcode-app/opencode-github-codespace-keepalive/main/plugins/keepalive.js"
+KEEPALIVE_PLUGIN="$HOME/.config/opencode/plugins/keepalive.js"
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 WA_CLIENT_PATCH="$(dirname "$SELF")/whatsapp-client.patch"
 
@@ -245,10 +247,28 @@ wa_warm_plugins() {
     -d "{}" "http://127.0.0.1:$PORT/api/rpc/keepalive/ping" >/dev/null 2>&1 || true
 }
 
+# The plugin normally arrives from postCreateCommand. An upgraded workspace
+# never re-runs postCreate, and a workspace created from an existing repo can
+# keep that repo's root devcontainer (no keepalive install), so repair it on
+# every start instead of assuming it is there.
+keepalive_install() {
+  [ -s "$KEEPALIVE_PLUGIN" ] && return 0
+
+  mkdir -p "$(dirname "$KEEPALIVE_PLUGIN")"
+  if curl -fsSL "$KEEPALIVE_PLUGIN_RAW" -o "$KEEPALIVE_PLUGIN.new" 2>/dev/null; then
+    mv "$KEEPALIVE_PLUGIN.new" "$KEEPALIVE_PLUGIN"
+    echo "keepalive: installed $KEEPALIVE_PLUGIN"
+  else
+    rm -f "$KEEPALIVE_PLUGIN.new"
+    echo "keepalive: install failed (non-fatal)"
+  fi
+}
+
 start_serve() {
   # A tmux session survives stop/start inside the same container and keeps the
   # password it was started with, so always replace it. The WhatsApp env rides
   # in the command string (a surviving tmux server would not import new env).
+  keepalive_install
   tmux kill-session -t opencode-server 2>/dev/null || true
 
   # Match only a real opencode process: the tmux server keeps the command
