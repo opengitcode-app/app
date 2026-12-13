@@ -850,7 +850,7 @@ index faac4a7..cc90f92 100644
      for (let i = 0; i < parts.length; i++) {
        const suffix = parts.length > 1 ? `\n(${i + 1}/${parts.length})` : ""
 -      await this.say(parts[i] + suffix, i === 0 ? quote : undefined)
-+      await this.say((prefix ?? "") + parts[i] + suffix, i === 0 ? quote : undefined)
++      await this.say((prefix ?? "") + parts[i] + suffix, quote)
      }
    }
  
