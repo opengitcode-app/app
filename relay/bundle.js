@@ -145021,6 +145021,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   awNotifying = /* @__PURE__ */ new Set();
   powerWork = Promise.resolve();
   typingWork = /* @__PURE__ */ new Map();
+  pendingProgress = /* @__PURE__ */ new Map();
   welcomeSending = false;
   agentChatName = "";
   agentChats = {};
@@ -146110,6 +146111,7 @@ This page refreshes every 15 s for a fresh QR.</p>
     await this.armAt(now + 1e3).catch(() => void 0);
   }
   async finishTypingTurn(linkId, messageId, seq) {
+    if (this.pendingProgress.get(linkId)?.messageId === messageId) this.pendingProgress.delete(linkId);
     const current = await this.ctx.storage.get(`tp:${linkId}`);
     if (current?.messageId === messageId) {
       await this.retireTypingPlaceholder(linkId, current, "Progress ended.", void 0, seq);
@@ -146123,9 +146125,9 @@ This page refreshes every 15 s for a fresh QR.</p>
   /** Finish an unused placeholder without creating a WhatsApp deletion notice. */
   async endTypingPlaceholder(current) {
     try {
-      const result = await this.sendText(withAgentMark(current.text), current.jid, 0, current.key);
-      if (!result.ok) {
-        this.log("typing.cleanup_failed", { status: result.status });
+      const result = await this.sock?.sendMessage(current.jid, { delete: current.key });
+      if (!result) {
+        this.log("typing.cleanup_failed", {});
         return false;
       }
       return true;
@@ -146201,7 +146203,7 @@ This page refreshes every 15 s for a fresh QR.</p>
       }
       this.sentIds.delete(id);
       this.settleSend(id);
-      return { ok: false, status: 500, error: String(error) };
+      return { ok: false, status: 503, error: String(error) };
     }
     try {
       if (!result?.message) return { ok: false, status: 500, error: "missing message after send" };
@@ -146601,6 +146603,7 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
     const result = await this.serializeTyping(linkId, async () => {
       const current = quoted ? await this.ctx.storage.get(`tp:${linkId}`).catch(() => void 0) : void 0;
       const matching = current?.messageId === replyTo ? current : void 0;
+      if (this.pendingProgress.get(linkId)?.messageId === replyTo) this.pendingProgress.delete(linkId);
       if (typeof replyTo === "string" && !matching) {
         console.log(JSON.stringify({ event: "wa_progress", action: "no_placeholder" }));
       }
@@ -146715,9 +146718,18 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
       return json({ success: true });
     }
     const sock = this.sock;
+    if (typing && !(sock && this.connection === "open")) {
+      return agentError(503, 131016, "Not accepted for delivery", "relay not connected", { "Retry-After": "3" });
+    }
     if (sock && this.connection === "open") {
       if (typing) {
-        await this.serializeTyping(linkId, () => this.showTypingPlaceholder(linkId, row.chat_jid, messageId, row.seq, progress)).catch(() => this.log("typing.placeholder_failed", {}));
+        this.pendingProgress.set(linkId, { jid: row.chat_jid, messageId, seq: row.seq, text: progress });
+        await this.serializeTyping(linkId, async () => {
+          const slot = this.pendingProgress.get(linkId);
+          if (!slot) return;
+          this.pendingProgress.delete(linkId);
+          await this.showTypingPlaceholder(linkId, slot.jid, slot.messageId, slot.seq, slot.text);
+        }).catch(() => this.log("typing.placeholder_failed", {}));
       }
       this.ctx.waitUntil((async () => {
         try {
