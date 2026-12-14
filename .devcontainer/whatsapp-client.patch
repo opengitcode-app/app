@@ -460,7 +460,7 @@ index faac4a7..f84628c 100644
  // ---------------------------------------------------------------- bridge
  
 +// Dots advance with elapsed time so a lost status response cannot freeze them.
-+const PROGRESS_SPINNER = ["", " •", " • •", " • • •"]
++const PROGRESS_SPINNER = [" •", " •", " • •", " • • •"]
 +const PROGRESS_INTERVAL_MS = 5500
 +
 +function toolLabel(name: string) {
@@ -636,7 +636,7 @@ index faac4a7..f84628c 100644
 +  async onInboxDelivered(sessionID: string | undefined, inboxID: unknown, at = Date.now()) {
 +    if (!sessionID || typeof inboxID !== "string") return
 +    const current = this.waitingForReply(sessionID)
-+    const wait = current?.inputID === inboxID ? current : current?.queue?.find((queued) => queued.inputID === inboxID)
++    const wait = current?.inputID === inboxID ? current : current?.queue?.find((queued) => queued.inputID === inboxID) ?? (current && !current.delivered ? current : current?.queue?.find((queued) => !queued.delivered))
 +    if (!current || !wait || wait.delivered) return
 +    wait.delivered = true
 +    wait.since = Math.max(wait.since, at)
@@ -836,7 +836,7 @@ index faac4a7..f84628c 100644
 +        this.host.finalReply(sessionID, wait.since, boundary, wait.inputID).catch(() => undefined),
 +        sleep(20_000).then(() => undefined),
 +      ])
-+      if (!reply) { this.log("warn", "reply confirm timed out; retrying on next idle", { sessionID }); return }
++      if (!reply) this.log("warn", "reply confirm missed; falling back to window lookup", { sessionID })
 +    }
 +    await this.finishReply(sessionID, wait, nextStarted ? undefined : hint, boundary, reply)
 +    if (nextStarted && this.waitingForReply(sessionID) === next) await this.onIdle(sessionID, hint, until)
