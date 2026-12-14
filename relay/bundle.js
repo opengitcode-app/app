@@ -146720,10 +146720,13 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
       await this.serializeTyping(linkId, () => this.finishTypingTurn(linkId, messageId, row.seq));
       return json({ success: true });
     }
-    const sock = this.sock;
-    if (typing && !(sock && this.connection === "open")) {
-      return agentError(503, 131016, "Not accepted for delivery", "relay not connected", { "Retry-After": "3" });
+    if (typing && !(this.sock && this.connection === "open")) {
+      await Promise.race([this.ensureSocket(), new Promise((resolve) => setTimeout(resolve, 5e3))]);
+      if (!(this.sock && this.connection === "open")) {
+        return agentError(503, 131016, "Not accepted for delivery", "relay not connected", { "Retry-After": "3" });
+      }
     }
+    const sock = this.sock;
     if (sock && this.connection === "open") {
       if (typing) {
         this.pendingProgress.set(linkId, { jid: row.chat_jid, messageId, seq: row.seq, text: progress });
