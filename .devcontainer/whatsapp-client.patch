@@ -483,7 +483,7 @@ index faac4a7..f84628c 100644
 +  sentAt: number
 +  sentText?: string
 +  /** True once a frame has been attempted, so one lost ack cannot gate the rest. */
-+  sentOnce?: boolean
++  sentOnce?: boolean; sentPhase?: "thinking" | "working" | "writing"
 +  request?: Promise<void>
 +  sending?: Promise<number>
 +}
@@ -726,11 +726,11 @@ index faac4a7..f84628c 100644
 +    // phases keep it below the chip instead of hiding it (user-visible gap).
 +    const preview = progress.draft.trim() ? toWhatsApp(progress.draft).trim() : ""
 +    const firstPreview = !!preview && !progress.previewSent
-+    const urgent = !progress.sentOnce || firstPreview
++    const urgent = !progress.sentOnce || firstPreview || progress.phase !== progress.sentPhase
 +    const text = [usage ? `${phase}\n${usage}` : phase, preview].filter(Boolean).join("\n\n")
 +    if (!urgent && text === progress.sentText && Date.now() - progress.sentAt < 21_000) return
 +    // Let the snapshot fallback run on the next frame even if this response is lost.
-+    progress.sentOnce = true
++    progress.sentOnce = true; progress.sentPhase = progress.phase
 +    progress.sending = this.wa.markRead(wamid, true, false, text, urgent)
 +    const status = await progress.sending
 +    if (status === 200) {
@@ -746,7 +746,7 @@ index faac4a7..f84628c 100644
 +    if (!wait?.progress) return
 +    const progress = wait.progress
 +    progress.eventAt = Date.now()
-+    progress.phase = phase
++    if (progress.phase !== phase) progress.checkedAt = 0; progress.phase = phase
 +    if (phase === "working" && typeof value === "string" && typeof toolId === "string") {
 +      progress.tools.set(toolId, value)
 +    }
