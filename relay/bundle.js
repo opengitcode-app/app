@@ -144860,6 +144860,7 @@ var EMPTY_BIND = {
   welcomeConnectionId: ""
 };
 var TYPING_PLACEHOLDER_TEXT = "\u2728 Working\u2026";
+var RECEIVED_TEXT = withAgentMark("`Received`");
 function withAgentMark(text) {
   if (text.includes("\u2728")) return text;
   const first = [...text][0] ?? "";
@@ -144872,6 +144873,9 @@ function shortRepo(name) {
 }
 __name(shortRepo, "shortRepo");
 var TYPING_PLACEHOLDER_TTL_MS = 6e5;
+var TYPING_EDIT_MISSES_BEFORE_REPLACE = 2;
+var TYPING_ORPHAN_MAX = 3;
+var TYPING_ORPHAN_RETRY_MS = 6e4;
 var SENT_IDS_LIMIT = 500;
 var SEND_TIMEOUT_MS = 1e4;
 var SEND_TIMEOUT = new Error("send_timeout");
@@ -145013,6 +145017,8 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   autoReply = false;
   linkSecret = "";
   wakePendingUntil = {};
+  /** Links whose wake acknowledgement is mid-send; guards the seq race below. */
+  awNotifying = /* @__PURE__ */ new Set();
   powerWork = Promise.resolve();
   typingWork = /* @__PURE__ */ new Map();
   welcomeSending = false;
@@ -145494,22 +145500,28 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   }
   /** One acknowledgement per burst; the seq guard survives DO eviction. */
   async notifyAutoWake(rows, linkId) {
-    const lastSeq = rows.reduce((max, row) => Math.max(max, row.seq), 0);
-    const state = await this.loadAutoWake(linkId);
-    if (lastSeq <= state.notifiedSeq) return;
-    const to = this.agentChats[linkId]?.jid ?? void 0;
-    const sent = await this.sendText(
-      "Waking your workspace \u2014 I'll run your message as soon as it's up.",
-      to,
-      8e3
-    );
-    if (!sent.ok) {
-      this.log("auto_wake.notice_failed", { error: sent.error });
-      return;
+    if (this.awNotifying.has(linkId)) return;
+    this.awNotifying.add(linkId);
+    try {
+      const lastSeq = rows.reduce((max, row) => Math.max(max, row.seq), 0);
+      const state = await this.loadAutoWake(linkId);
+      if (lastSeq <= state.notifiedSeq) return;
+      const to = this.agentChats[linkId]?.jid ?? void 0;
+      const sent = await this.sendText(
+        withAgentMark("Waking your workspace \u2014 I'll run your message as soon as it's up."),
+        to,
+        8e3
+      );
+      if (!sent.ok) {
+        this.log("auto_wake.notice_failed", { error: sent.error });
+        return;
+      }
+      state.notifiedSeq = lastSeq;
+      await this.saveAutoWake(linkId, state);
+      this.log("auto_wake.notice", { seq: lastSeq, linkId, target: to ? "agent_chat" : "self" });
+    } finally {
+      this.awNotifying.delete(linkId);
     }
-    state.notifiedSeq = lastSeq;
-    await this.saveAutoWake(linkId, state);
-    this.log("auto_wake.notice", { seq: lastSeq, linkId, target: to ? "agent_chat" : "self" });
   }
   // ---------- persistence (DO SQLite) ----------
   async loadCreds() {
@@ -146034,29 +146046,30 @@ This page refreshes every 15 s for a fresh QR.</p>
     return run;
   }
   async showTypingPlaceholder(linkId, jid, messageId, seq, progress) {
-    let current = await this.ctx.storage.get(`tp:${linkId}`);
+    const current = await this.ctx.storage.get(`tp:${linkId}`);
     const text = withAgentMark(progress || TYPING_PLACEHOLDER_TEXT);
     const lastSeq = await this.ctx.storage.get(`tls:${linkId}`) ?? (current ? this.inbound.byMessageId(current.messageId, linkId)?.seq : void 0);
-    if (lastSeq !== void 0 && (seq < lastSeq || seq === lastSeq && current?.messageId !== messageId)) return;
+    if (lastSeq !== void 0 && seq <= lastSeq && current?.messageId !== messageId) return;
+    const latestSeq = Math.max(seq, lastSeq ?? seq);
     if (current?.key.id && current.messageId === messageId) {
-      if (progress && text !== current.text) {
+      if (text === RECEIVED_TEXT && (current.text !== RECEIVED_TEXT || current.misses)) return;
+      let updated = current;
+      if (progress && (text !== current.text || current.misses)) {
         const edit = await this.sendText(text, current.jid, 0, current.key);
-        if (!edit.ok) {
-          console.log(JSON.stringify({ event: "wa_progress", action: "edit_failed", status: edit.status }));
-          await this.ctx.storage.delete(`tp:${linkId}`).catch(() => void 0);
-          current = void 0;
-        } else {
-          current.text = text;
+        if (edit.ok) {
+          updated = { ...current, text, misses: 0 };
           console.log(JSON.stringify({ event: "wa_progress", action: "edited" }));
+        } else {
+          const misses = (current.misses ?? 0) + 1;
+          updated = { ...current, misses };
+          console.log(JSON.stringify({ event: "wa_progress", action: "edit_failed", status: edit.status, misses }));
         }
       }
-      if (current) {
-        await this.ctx.storage.put({
-          [`tp:${linkId}`]: { ...current, at: Date.now() },
-          [`tls:${linkId}`]: seq
-        });
-        return;
-      }
+      await this.ctx.storage.put({
+        [`tp:${linkId}`]: { ...updated, at: Date.now() },
+        [`tls:${linkId}`]: latestSeq
+      });
+      if ((updated.misses ?? 0) < TYPING_EDIT_MISSES_BEFORE_REPLACE || !progress) return;
     }
     const result = await this.sendText(text, jid);
     if (!result.ok) {
@@ -146070,17 +146083,55 @@ This page refreshes every 15 s for a fresh QR.</p>
       at: Date.now(),
       text
     };
-    await this.ctx.storage.put({ [`tp:${linkId}`]: placeholder, [`tls:${linkId}`]: seq });
+    if (current?.key.id) {
+      await this.retireTypingPlaceholder(linkId, current, "Progress ended.", placeholder, latestSeq);
+    } else {
+      await this.ctx.storage.put({ [`tp:${linkId}`]: placeholder, [`tls:${linkId}`]: latestSeq });
+    }
     console.log(JSON.stringify({ event: "wa_progress", action: current ? "replaced" : "created" }));
-    if (current?.key.id) await this.endTypingPlaceholder(current, "Progress ended.");
+  }
+  /** Keep the old message reachable across replacements, failed edits and restarts. */
+  async retireTypingPlaceholder(linkId, current, text, replacement, seq) {
+    const activeKey = `tp:${linkId}`;
+    const retiredKey = `tpo:${linkId}`;
+    const retiredSeq = seq ?? this.inbound.byMessageId(current.messageId, linkId)?.seq;
+    const now = Date.now();
+    await this.ctx.storage.transaction(async (txn) => {
+      const retired = await txn.get(retiredKey) ?? [];
+      retired.push({ jid: current.jid, key: current.key, at: now, text, nextAt: now });
+      await txn.put(retiredKey, retired.slice(-TYPING_ORPHAN_MAX));
+      if (replacement) await txn.put(activeKey, replacement);
+      else await txn.delete(activeKey);
+      if (retiredSeq !== void 0) {
+        const lastSeq = await txn.get(`tls:${linkId}`);
+        await txn.put(`tls:${linkId}`, Math.max(retiredSeq, lastSeq ?? retiredSeq));
+      }
+    });
+    await this.armAt(now + 1e3).catch(() => void 0);
+  }
+  async finishTypingTurn(linkId, messageId, seq) {
+    const current = await this.ctx.storage.get(`tp:${linkId}`);
+    if (current?.messageId === messageId) {
+      await this.retireTypingPlaceholder(linkId, current, "Progress ended.", void 0, seq);
+      return;
+    }
+    const lastSeq = await this.ctx.storage.get(`tls:${linkId}`);
+    if (lastSeq === void 0 || seq > lastSeq) {
+      await this.ctx.storage.put(`tls:${linkId}`, seq);
+    }
   }
   /** Finish an unused placeholder without creating a WhatsApp deletion notice. */
-  async endTypingPlaceholder(current, text) {
+  async endTypingPlaceholder(current) {
     try {
-      const result = await this.sendText(withAgentMark(text), current.jid, 0, current.key);
-      if (!result.ok) this.log("typing.cleanup_failed", { status: result.status });
+      const result = await this.sendText(withAgentMark(current.text), current.jid, 0, current.key);
+      if (!result.ok) {
+        this.log("typing.cleanup_failed", { status: result.status });
+        return false;
+      }
+      return true;
     } catch {
       this.log("typing.cleanup_failed", {});
+      return false;
     }
   }
   async expireTypingPlaceholder() {
@@ -146088,10 +146139,26 @@ This page refreshes every 15 s for a fresh QR.</p>
     await Promise.allSettled(Object.keys(this.links).map((linkId) => this.serializeTyping(linkId, async () => {
       const current = await this.ctx.storage.get(`tp:${linkId}`);
       if (current && Date.now() - current.at >= TYPING_PLACEHOLDER_TTL_MS) {
-        await this.ctx.storage.delete(`tp:${linkId}`);
-        await this.endTypingPlaceholder(current, "Progress expired.");
+        await this.retireTypingPlaceholder(linkId, current, "Progress expired.");
       }
+      await this.expireRetiredPlaceholders(linkId);
     })));
+  }
+  /** Close placeholders retired during an outage; drop each one on success or age. */
+  async expireRetiredPlaceholders(linkId) {
+    const key = `tpo:${linkId}`;
+    const retired = await this.ctx.storage.get(key);
+    if (!retired?.length) return;
+    const now = Date.now();
+    const left = retired.filter((item) => now - item.at < TYPING_PLACEHOLDER_TTL_MS);
+    const due = left.findIndex((item) => item.nextAt <= now);
+    if (due !== -1 && this.connection === "open") {
+      const item = left[due];
+      if (await this.endTypingPlaceholder(item)) left.splice(due, 1);
+      else item.nextAt = Date.now() + TYPING_ORPHAN_RETRY_MS;
+    }
+    if (left.length) await this.ctx.storage.put(key, left);
+    else await this.ctx.storage.delete(key);
   }
   /**
    * Shared send path for /send and the Agent Platform messages endpoint. `waitOpenMs` bounds the
@@ -146516,8 +146583,8 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
     await this.loadAgentChats();
     const self2 = this.selfDigits();
     const replyTo = body.context?.message_id;
-    const quotedChat = typeof replyTo === "string" ? this.inbound.byMessageId(replyTo, linkId)?.chat_jid : void 0;
-    if (typeof replyTo === "string" && !quotedChat) {
+    const quoted = typeof replyTo === "string" ? this.inbound.byMessageId(replyTo, linkId) : void 0;
+    if (typeof replyTo === "string" && !quoted) {
       return agentError(
         400,
         131009,
@@ -146526,13 +146593,13 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
       );
     }
     const linkChat = this.agentChats[linkId]?.jid ?? void 0;
-    const groupTarget = quotedChat?.endsWith("@g.us") ? quotedChat : linkChat;
+    const groupTarget = quoted?.chat_jid.endsWith("@g.us") ? quoted.chat_jid : linkChat;
     const isGroupSend = participant === null && Boolean(groupTarget);
     if (!isGroupSend && participant !== self2.pn && participant !== self2.lid) {
       return agentError(403, 131005, "The recipient is not the agent's creator", "This relay delivers to the linked agent chat or its own self-chat");
     }
     const result = await this.serializeTyping(linkId, async () => {
-      const current = typeof replyTo === "string" ? await this.ctx.storage.get(`tp:${linkId}`).catch(() => void 0) : void 0;
+      const current = quoted ? await this.ctx.storage.get(`tp:${linkId}`).catch(() => void 0) : void 0;
       const matching = current?.messageId === replyTo ? current : void 0;
       if (typeof replyTo === "string" && !matching) {
         console.log(JSON.stringify({ event: "wa_progress", action: "no_placeholder" }));
@@ -146545,15 +146612,20 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
           edit = await this.sendText(withAgentMark(text), matching.jid, 0, matching.key);
         }
         if (edit.ok) {
-          await this.ctx.storage.delete(`tp:${linkId}`).catch(() => void 0);
+          await this.ctx.storage.transaction(async (txn) => {
+            const lastSeq = await txn.get(`tls:${linkId}`);
+            if (quoted && (lastSeq === void 0 || quoted.seq > lastSeq)) {
+              await txn.put(`tls:${linkId}`, quoted.seq);
+            }
+            await txn.delete(`tp:${linkId}`);
+          }).catch(() => this.log("typing.cleanup_failed", {}));
           console.log(JSON.stringify({ event: "wa_progress", action: "finalized" }));
           return { ...edit, id: matching.key.id };
         }
       }
       const sent = await this.sendText(withAgentMark(text), matching?.jid ?? groupTarget);
-      if (sent.ok && matching) {
-        await this.ctx.storage.delete(`tp:${linkId}`).catch(() => void 0);
-        await this.endTypingPlaceholder(matching, "Reply sent separately.");
+      if (sent.ok && matching?.key.id) {
+        await this.retireTypingPlaceholder(linkId, matching, "Reply sent separately.").catch(() => this.log("typing.cleanup_failed", {}));
       }
       return sent;
     });
@@ -146569,7 +146641,6 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
       messages: [{ id: result.id }]
     });
   }
-  /** POST /agent/v1/statuses — read receipt plus optional typing indicator. */
   /**
    * Cold catch-up + auto-notice (slice 3). Opens the socket long enough for WhatsApp's offline
    * buffer to arrive, then — only if no client has polled recently (plugin down) — sends ONE
@@ -146613,6 +146684,7 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
     await this.idle();
     return json({ ok: true, connection: "closed", noticed, unnotified });
   }
+  /** POST /agent/v1/statuses — read receipt, typing indicator, or prompt completion. */
   async agentStatus(body, presented) {
     const linkId = await this.feedLink(presented ?? null);
     if (!linkId) return json({ ok: false, error: "unauthorized" }, 401);
@@ -146637,6 +146709,10 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
     const row = this.inbound.byMessageId(messageId, linkId);
     if (!row) {
       return agentError(400, 131009, "Missing or malformed required fields", 'Field "message_id" must be a wamid issued by this platform');
+    }
+    if (body.opengitcode_progress === null) {
+      await this.serializeTyping(linkId, () => this.finishTypingTurn(linkId, messageId, row.seq));
+      return json({ success: true });
     }
     const sock = this.sock;
     if (sock && this.connection === "open") {

@@ -1,5 +1,5 @@
 diff --git a/src/index.ts b/src/index.ts
-index faac4a7..022dd3f 100644
+index faac4a7..f84628c 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -101,6 +101,41 @@ type ModelRef = { providerID: string; modelID: string; name?: string }
@@ -408,31 +408,45 @@ index faac4a7..022dd3f 100644
        const text = (last?.content ?? [])
          .filter((p: any) => p?.type === "text" && p.text?.trim())
          .map((p: any) => p.text.trim())
-@@ -736,17 +1019,20 @@ class WhatsApp {
+@@ -736,22 +1019,33 @@ class WhatsApp {
    }
  
    /** Mark read (optionally with typing). 403 means the sender is not the agent's creator. */
 -  async markRead(messageId: string, typing = false, wait = true) {
-+  async markRead(messageId: string, typing = false, wait = true, progress?: string, firstPreview = false) {
++  async markRead(messageId: string, typing = false, wait = true, progress?: string | null, immediate = false) {
      const gap = this.lastStatus + this.interval - Date.now()
 -    if (gap > 0) {
-+    // The relay's progress extension allows one immediate preview rather than
-+    // waiting for the next regular status refresh on a short answer.
-+    if (gap > 0 && !firstPreview) {
++    // A first frame, first preview, or completion can bypass the status interval.
++    if (gap > 0 && !immediate) {
        if (!wait) return 0
        await sleep(gap)
      }
      this.lastStatus = Date.now()
      const body: any = { messaging_product: "whatsapp", status: "read", message_id: messageId }
      if (typing) body.typing_indicator = { type: "text" }
-+    if (progress) body.opengitcode_progress = progress
++    if (progress !== undefined) body.opengitcode_progress = progress
++    const started = Date.now()
      try {
 -      return (await this.call("POST", "/statuses", body)).status
-+      return (await this.call("POST", "/statuses", body, progress ? AbortSignal.timeout(5000) : undefined)).status
-     } catch {
+-    } catch {
++      const signal = progress === undefined ? undefined : AbortSignal.timeout(progress === null ? 15_000 : 5_000)
++      const { status } = await this.call("POST", "/statuses", body, signal)
++      if (status >= 400) this.log("warn", "status update failed", { status, ms: Date.now() - started })
++      return status
++    } catch (e) {
++      this.log("warn", "status update failed", { ms: Date.now() - started, error: String(e) })
        return 0
      }
-@@ -768,7 +1054,7 @@ class WhatsApp {
+   }
+
++  finishProgress(messageId: string) {
++    void this.markRead(messageId, false, false, null, true)
++  }
++
+   /** Serialized, paced send. Resolves to the wamid, or undefined if it was not sent. */
+   send(to: string, text: string, quote?: string): Promise<string | undefined> {
+     const job = this.chain.then(() => this.sendNow(to, text, quote))
+@@ -768,7 +1062,7 @@ class WhatsApp {
        this.lastSend = Date.now()
        let res
        try {
@@ -441,11 +455,11 @@ index faac4a7..022dd3f 100644
        } catch (e) {
          // Connection reset / timeout: unknown whether it was sent; don't risk a duplicate.
          this.log("warn", "send failed (network); not retrying", { error: String(e) })
-@@ -793,6 +1079,46 @@ class WhatsApp {
+@@ -793,6 +1087,48 @@ class WhatsApp {
  
  // ---------------------------------------------------------------- bridge
  
-+// Placeholder cycle: dots are appended after the label chip, one more per edit.
++// Dots advance with elapsed time so a lost status response cannot freeze them.
 +const PROGRESS_SPINNER = ["", " •", " • •", " • • •"]
 +const PROGRESS_INTERVAL_MS = 5500
 +
@@ -460,13 +474,16 @@ index faac4a7..022dd3f 100644
 +  draft: string
 +  draftPending?: boolean
 +  tools: Map<string, string>
-+  frame: number
++  /** When the turn's progress started; dots derive from this, not the ack. */
++  frameAt: number
 +  checkedAt: number
 +  eventAt?: number
 +  probeUntil?: number
 +  previewSent?: boolean
 +  sentAt: number
 +  sentText?: string
++  /** True once a frame has been attempted, so one lost ack cannot gate the rest. */
++  sentOnce?: boolean
 +  request?: Promise<void>
 +  sending?: Promise<number>
 +}
@@ -480,7 +497,6 @@ index faac4a7..022dd3f 100644
 +  delivered?: boolean
 +  finishing?: boolean
 +  expires?: number
-+  receivedAck?: Promise<number>
 +  progress?: TurnProgress
 +  queue?: AwaitedReply[]
 +}
@@ -488,7 +504,7 @@ index faac4a7..022dd3f 100644
  class Bridge {
    private abort = new AbortController()
    private state: State
-@@ -801,7 +1127,7 @@ class Bridge {
+@@ -801,7 +1137,7 @@ class Bridge {
    private wamidByRequest = new Map<string, string>()
    private questionsById = new Map<string, QuestionState>()
    private questionsByWamid = new Map<string, QuestionState>()
@@ -497,7 +513,7 @@ index faac4a7..022dd3f 100644
    private typing = new Map<string, ReturnType<typeof setInterval>>()
    private lastList: string[] = []
    private lastProjects: string[] = []
-@@ -858,7 +1184,7 @@ class Bridge {
+@@ -858,7 +1194,7 @@ class Bridge {
  
    private releaseLock() {
      try {
@@ -506,7 +522,7 @@ index faac4a7..022dd3f 100644
      } catch {}
    }
  
-@@ -876,7 +1202,10 @@ class Bridge {
+@@ -876,7 +1212,10 @@ class Bridge {
  
    private async run() {
      let backoff = 0
@@ -518,7 +534,7 @@ index faac4a7..022dd3f 100644
      while (!this.stopped) {
        const started = Date.now()
        let res
-@@ -895,8 +1224,14 @@ class Bridge {
+@@ -895,8 +1234,14 @@ class Bridge {
        } else if (res.status === 204) {
          backoff = 0 // nothing new; re-poll with the same offset
        } else if (res.status === 409) {
@@ -535,7 +551,7 @@ index faac4a7..022dd3f 100644
        } else if (res.status === 401 || (res.status === 400 && res.json?.error?.code === 100)) {
          this.log("error", "WhatsApp API key rejected; regenerate it in Chat info > API key")
          break
-@@ -967,8 +1302,9 @@ class Bridge {
+@@ -967,8 +1312,9 @@ class Bridge {
      const question = text && !isCommand && !approval && !quotedPermission ? (quotedQuestion ?? this.latestQuestion()) : undefined
      const isPrompt = !!text && !approval && !question && !isCommand
  
@@ -547,7 +563,7 @@ index faac4a7..022dd3f 100644
      if (m.type !== "text") return void (await this.say("Only text messages are supported for now.", m.id))
      if (!text) return
      if (approval) return this.answer(quotedPermission ?? [...this.pendingByWamid.values()].at(-1)!, approval)
-@@ -995,7 +1331,10 @@ class Bridge {
+@@ -995,7 +1341,10 @@ class Bridge {
  
    private setCurrent(id: string | undefined) {
      if (id) this.state.sessions[this.key] = id
@@ -559,7 +575,18 @@ index faac4a7..022dd3f 100644
      this.save()
    }
  
-@@ -1049,6 +1388,10 @@ class Bridge {
+@@ -1027,8 +1376,10 @@ class Bridge {
+
+   /** Stops following a session we switched away from: no reply, no typing, its prompts stay in the TUI. */
+   private async leave(sessionID: string) {
++    const wait = this.awaiting.get(sessionID)
+     this.awaiting.delete(sessionID)
+     this.stopTyping(sessionID)
++    if (wait && !wait.finishing) this.wa.finishProgress(wait.wamid)
+     if (this.opts.forward === "all") return
+     for (const [wamid, req] of [...this.pendingByWamid]) {
+       if ((await this.root(req.sessionID)) !== sessionID) continue
+@@ -1049,6 +1400,10 @@ class Bridge {
      return created.id
    }
  
@@ -570,7 +597,7 @@ index faac4a7..022dd3f 100644
    private async prompt(text: string, m: WaMessage) {
      let sessionID: string
      try {
-@@ -1057,28 +1400,173 @@ class Bridge {
+@@ -1057,28 +1412,175 @@ class Bridge {
        await this.say(`⚠️ ${String(e)}`, m.id)
        return
      }
@@ -590,11 +617,13 @@ index faac4a7..022dd3f 100644
 +    const error = await this.host.prompt(sessionID, text, this.state.models[sessionID], wait.inputID)
      if (error) {
 -      this.awaiting.delete(sessionID)
+-      await this.say(`⚠️ opencode rejected the prompt: ${error}`, m.id)
 +      const current = this.waitingForReply(sessionID)
 +      if (current === wait) this.advanceReply(sessionID, wait)
 +      else if (current?.queue) current.queue = current.queue.filter((queued) => queued !== wait)
-+      await wait.receivedAck
-       await this.say(`⚠️ opencode rejected the prompt: ${error}`, m.id)
++      await this.say(`⚠️ opencode rejected the prompt: ${error}`, m.id).finally(() => {
++        if (current === wait) this.wa.finishProgress(m.id)
++      })
        return
      }
 -    this.startTyping(sessionID, m.id, false) // verifySender already showed the indicator
@@ -626,9 +655,10 @@ index faac4a7..022dd3f 100644
      this.stopTyping(sessionID)
 -    if (now) void this.wa.markRead(wamid, true, false)
 +    if (this.host.multiProject) {
-+      wait.progress ??= { phase: "working", draft: "", tools: new Map(), frame: 0, checkedAt: 0, sentAt: 0 }
-+      // Send Received before the first progress frame, regardless of delivery order.
-+      wait.receivedAck ??= this.wa.markRead(wamid, true, false, "`Received`", true)
++      if (!wait.progress) {
++        wait.progress = { phase: "working", draft: "", tools: new Map(), frameAt: performance.now(), checkedAt: 0, sentAt: 0 }
++        void this.wa.markRead(wamid, true, false, "`Received`", true)
++      }
 +      this.sendProgress(sessionID, wamid, wait.since, wait.progress)
 +    } else if (now) {
 +      void this.wa.markRead(wamid, true, false)
@@ -665,9 +695,7 @@ index faac4a7..022dd3f 100644
 +  private async refreshProgress(sessionID: string, wamid: string, since: number, progress: TurnProgress) {
 +    const wait = this.waitingForReply(sessionID)
 +    if (wait?.progress !== progress) return
-+    await wait.receivedAck
-+    if (this.waitingForReply(sessionID)?.progress !== progress) return
-+    const firstFrame = !progress.sentText && !progress.eventAt
++    const firstFrame = !progress.sentOnce && !progress.eventAt
 +    // Snapshot fallback only when the event stream looks dead; it is expensive.
 +    if (!firstFrame && (!progress.eventAt || Date.now() - progress.eventAt >= 15_000)) {
 +      // Bound the snapshot: a stalled read must not wedge progress.request
@@ -691,22 +719,24 @@ index faac4a7..022dd3f 100644
 +    const usage = tools.length ? `\`${`Used ${progress.tools.size} ${tools.join(", ")}`.replace(/_/g, "__")}\` ` : ""
 +    const writing = progress.phase === "writing"
 +    const label = { thinking: "Thinking", working: "Working", writing: "Writing reply" }[progress.phase]
-+    const dots = writing ? "…" : PROGRESS_SPINNER[progress.frame]
++    const frame = Math.floor((performance.now() - progress.frameAt) / PROGRESS_INTERVAL_MS)
++    const dots = writing ? "…" : PROGRESS_SPINNER[frame % PROGRESS_SPINNER.length]
 +    const phase = `\`✨ ${label}${dots}\``
 +    // The preview renders whenever there is a last text — working/thinking
 +    // phases keep it below the chip instead of hiding it (user-visible gap).
 +    const preview = progress.draft.trim() ? toWhatsApp(progress.draft).trim() : ""
 +    const firstPreview = !!preview && !progress.previewSent
-+    const urgent = !progress.sentText || firstPreview
++    const urgent = !progress.sentOnce || firstPreview
 +    const text = [usage ? `${phase}\n${usage}` : phase, preview].filter(Boolean).join("\n\n")
 +    if (!urgent && text === progress.sentText && Date.now() - progress.sentAt < 21_000) return
++    // Let the snapshot fallback run on the next frame even if this response is lost.
++    progress.sentOnce = true
 +    progress.sending = this.wa.markRead(wamid, true, false, text, urgent)
 +    const status = await progress.sending
 +    if (status === 200) {
 +      if (firstPreview) progress.previewSent = true
 +      progress.sentText = text
 +      progress.sentAt = Date.now()
-+      progress.frame = (progress.frame + 1) % PROGRESS_SPINNER.length
 +    }
 +  }
 +
@@ -751,7 +781,7 @@ index faac4a7..022dd3f 100644
    private stopTyping(sessionID: string) {
      const t = this.typing.get(sessionID)
      if (t) clearInterval(t)
-@@ -1099,23 +1587,85 @@ class Bridge {
+@@ -1099,23 +1601,91 @@ class Bridge {
      return id
    }
  
@@ -804,9 +834,9 @@ index faac4a7..022dd3f 100644
 +      // If we missed delivery, require the exact user message in the transcript.
 +      reply = await Promise.race([
 +        this.host.finalReply(sessionID, wait.since, boundary, wait.inputID).catch(() => undefined),
-+        sleep(2000).then(() => undefined),
++        sleep(20_000).then(() => undefined),
 +      ])
-+      if (!reply) return
++      if (!reply) { this.log("warn", "reply confirm timed out; retrying on next idle", { sessionID }); return }
 +    }
 +    await this.finishReply(sessionID, wait, nextStarted ? undefined : hint, boundary, reply)
 +    if (nextStarted && this.waitingForReply(sessionID) === next) await this.onIdle(sessionID, hint, until)
@@ -825,7 +855,6 @@ index faac4a7..022dd3f 100644
 +    const sending = wait.progress?.sending
 +    wait.progress = undefined // A snapshot already in flight must not send after the final reply.
 +    try {
-+      await wait.receivedAck
 +      await sending
 +      // Bound the session-context lookup so a stalled call cannot block the queue.
 +      const reply = confirmedReply ?? await Promise.race([
@@ -834,10 +863,17 @@ index faac4a7..022dd3f 100644
 +      ])
 +      let text = reply?.text ?? ""
 +      const err = reply?.error ?? hint
-+      if (err) text = `${text ? text + "\n\n" : ""}⚠️ ${err}`
-+      if (!text) text = "✅ Done (no text reply)."
++      // A clean textless turn stays silent; a failed turn says why.
++      if (!text) {
++        if (!err) return
++        text = `⚠️ No reply — ${err}`
++      } else if (err) {
++        text = `${text}\n\n⚠️ ${err}`
++      }
 +      await this.sendLong(text, wait.wamid, "✨ ")
 +    } finally {
++      // Close this prompt's progress even if the final send failed.
++      this.wa.finishProgress(wait.wamid)
 +      this.advanceReply(sessionID, wait)
 +    }
    }
@@ -848,7 +884,7 @@ index faac4a7..022dd3f 100644
      let parts = chunk(toWhatsApp(text))
      if (parts.length > MAX_CHUNKS) {
        parts = parts.slice(0, MAX_CHUNKS)
-@@ -1123,7 +1673,7 @@ class Bridge {
+@@ -1123,7 +1688,7 @@ class Bridge {
      }
      for (let i = 0; i < parts.length; i++) {
        const suffix = parts.length > 1 ? `\n(${i + 1}/${parts.length})` : ""
@@ -857,7 +893,7 @@ index faac4a7..022dd3f 100644
      }
    }
  
-@@ -1257,8 +1807,14 @@ class Bridge {
+@@ -1257,10 +1822,16 @@ class Bridge {
      const lines = shown.map((x, i) => {
        const mark = current && modelKey(current.model) === modelKey(x) ? "▶️ " : ""
        const star = def && modelKey(def) === modelKey(x) ? " ⭐" : ""
@@ -874,7 +910,9 @@ index faac4a7..022dd3f 100644
 +      if (!(await this.say(`${heading} (▶️ current · ⭐ default):\n${page}${footer}\n\nSwitch with /model <n>`, m.id))) return
 +    }
    }
-@@ -1325,9 +1881,25 @@ class Bridge {
+
+   private async model(arg: string, m: WaMessage) {
+@@ -1325,9 +1896,25 @@ class Bridge {
    // ------------------------------------------------------------ commands
  
    private async command(text: string, m: WaMessage) {
@@ -903,7 +941,7 @@ index faac4a7..022dd3f 100644
        case "/new": {
          const created = await this.host.createSession(arg || "WhatsApp", this.cwd())
          if (!created) return void (await this.say("⚠️ Could not create a session.", m.id))
-@@ -1378,6 +1950,22 @@ class Bridge {
+@@ -1378,6 +1965,22 @@ class Bridge {
          return this.models(arg, m)
        case "/model":
          return this.model(arg, m)
@@ -926,7 +964,7 @@ index faac4a7..022dd3f 100644
        case "/stop": {
          const id = this.current()
          if (!id) return void (await this.say("No active session.", m.id))
-@@ -1399,27 +1987,96 @@ class Bridge {
+@@ -1399,27 +2002,101 @@ class Bridge {
            m.id,
          ))
        }
@@ -969,8 +1007,8 @@ index faac4a7..022dd3f 100644
 +        }
 +        return this.runRegisteredCommand(cmd.slice(1), arg, m)
 +      }
-     }
-   }
++    }
++  }
 +
 +  private async runRegisteredCommand(name: string, arg: string, m: WaMessage) {
 +    try {
@@ -991,16 +1029,21 @@ index faac4a7..022dd3f 100644
 +      // V1 waits for the turn, and a registered executor can take time on V2.
 +      // Keep polling WhatsApp so the user can answer approvals or stop the turn.
 +      void this.host.command(sessionID, name, arg).catch(async (e) => {
-+        if (this.awaiting.get(sessionID) === wait) {
++        const active = this.awaiting.get(sessionID) === wait
++        if (active) {
 +          this.awaiting.delete(sessionID)
 +          this.stopTyping(sessionID)
 +        }
-+        await this.say(`/${name} failed: ${clip(String(e), 350)}`, m.id)
++        try {
++          await this.say(`/${name} failed: ${clip(String(e), 350)}`, m.id)
++        } finally {
++          if (active) this.wa.finishProgress(m.id)
++        }
 +      }).catch(() => {})
 +    } catch (e) {
 +      await this.say(`/${name} could not run: ${clip(String(e), 350)}`, m.id)
-+    }
-+  }
+     }
+   }
 +
 +  private async help(m: WaMessage) {
 +    return void (await this.say(
@@ -1042,7 +1085,7 @@ index faac4a7..022dd3f 100644
  }
  
  // ---------------------------------------------------------------- plugin entrypoints
-@@ -1432,6 +2089,12 @@ function startBridge(host: Host, directory: string, raw: unknown) {
+@@ -1432,6 +2109,12 @@ function startBridge(host: Host, directory: string, raw: unknown) {
    const g = globalThis as any
    // One bridge per process: opencode creates a plugin instance per project location.
    if (g[GLOBAL_KEY] && !g[GLOBAL_KEY].stopped) return undefined
@@ -1055,7 +1098,7 @@ index faac4a7..022dd3f 100644
    const bridge = new Bridge(
      host,
      directory,
-@@ -1503,9 +2166,16 @@ const server: PluginV1 = async (input, options) => {
+@@ -1503,9 +2186,16 @@ const server: PluginV1 = async (input, options) => {
  const V2_EVENTS = [
    "permission.asked",
    "permission.replied",
@@ -1072,3 +1115,46 @@ index faac4a7..022dd3f 100644
  ]
  const V2_FORM_EVENTS = ["form.created", "form.replied", "form.cancelled"]
  
+@@ -485,19 +606,27 @@
+     const types = bridge.opts.questionGuard ? V2_EVENTS : [...V2_EVENTS, ...V2_FORM_EVENTS]
+-    void (async () => {
+-      try {
+-        const stream = (ctx.event as any).subscribe({ types, signal: controller.signal })
+-        for await (const event of stream as AsyncIterable<any>) {
+-          if (controller.signal.aborted) break
+-          try {
+-            await this.onEvent(bridge, event)
+-          } catch (err) {
+-            bridge.log("error", `event ${event?.type} failed`, { error: String(err) })
+-          }
+-        }
+-      } catch (err) {
+-        if (!controller.signal.aborted) bridge.log("error", "event stream ended", { error: String(err) })
+-      }
+-    })()
++    void (async () => {
++      // A clean server close used to exit silently, leaving the bridge deaf (#14). Resubscribe until aborted.
++      for (;;) {
++        try {
++          const stream = (ctx.event as any).subscribe({ types, signal: controller.signal })
++          for await (const event of stream as AsyncIterable<any>) {
++            if (controller.signal.aborted) return
++            try {
++              await this.onEvent(bridge, event)
++            } catch (err) {
++              bridge.log("error", `event ${event?.type} failed`, { error: String(err) })
++            }
++          }
++          if (controller.signal.aborted) return
++          bridge.log("warn", "event stream ended cleanly; resubscribing")
++        } catch (err) {
++          if (controller.signal.aborted) return
++          bridge.log("warn", "event stream error; resubscribing", { error: String(err) })
++        }
++        await sleep(2000)
++        if (controller.signal.aborted) return
++      }
++    })()
+   }
+ 
+   private async onEvent(bridge: Bridge, event: any) {
