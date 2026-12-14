@@ -146125,7 +146125,10 @@ This page refreshes every 15 s for a fresh QR.</p>
   /** Finish an unused placeholder without creating a WhatsApp deletion notice. */
   async endTypingPlaceholder(current) {
     try {
-      const result = await this.sock?.sendMessage(current.jid, { delete: current.key });
+      const result = await withTimeout(
+        this.sock?.sendMessage(current.jid, { delete: current.key }) ?? Promise.reject(new Error("no socket")),
+        SEND_TIMEOUT_MS
+      );
       if (!result) {
         this.log("typing.cleanup_failed", {});
         return false;
@@ -146167,7 +146170,7 @@ This page refreshes every 15 s for a fresh QR.</p>
    * wait for a connecting socket; the legacy /send contract keeps its immediate 409.
    */
   async sendText(text, to, waitOpenMs = 0, edit) {
-    await this.ensureSocket();
+    await Promise.race([this.ensureSocket(), new Promise((resolve) => setTimeout(resolve, 5e3))]);
     const deadline = Date.now() + waitOpenMs;
     while (this.connection !== "open" && Date.now() < deadline) {
       await new Promise((resolve) => setTimeout(resolve, 300));
