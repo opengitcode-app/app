@@ -346,6 +346,8 @@ var TgSession = class extends DurableObject {
   pollGen = {};
   lastPollAt = {};
   placeholders = {};
+  progressClosedAt = {};
+  statusWork = /* @__PURE__ */ new Map();
   constructor(state, env) {
     super(state, env);
     this.env = env;
@@ -713,7 +715,7 @@ var TgSession = class extends DurableObject {
       return agentError(400, 131009, "Missing or malformed required fields", 'Field "message_id" must be a wamid issued by this platform');
     }
     if (body.opengitcode_progress === null) {
-      await this.clearPlaceholder(linkId);
+      await this.serializeStatus(linkId, () => this.clearPlaceholder(linkId));
       return json({ success: true });
     }
     if (!typing) return json({ success: true });
@@ -722,21 +724,38 @@ var TgSession = class extends DurableObject {
     if (!link?.chatJid) return json({ success: true });
     const clean = progress.replace(/(^|\n)`✨\s*/g, "$1`").replace(/`([^`\n]*)`/g, (_m, inner) => `\`${inner.replace(/__/g, "_")}\``);
     const frame = clean || "Working\u2026";
-    const existing = this.placeholders[linkId];
+    await this.serializeStatus(linkId, () => this.showProgress(linkId, link.chatJid, frame));
+    return json({ success: true });
+  }
+  /** Progress and replies for one link are serialized so frames cannot race. */
+  serializeStatus(linkId, work) {
+    const run = (this.statusWork.get(linkId) ?? Promise.resolve()).then(work, work);
+    const tail = run.then(() => void 0, () => void 0);
+    this.statusWork.set(linkId, tail);
+    void tail.then(() => {
+      if (this.statusWork.get(linkId) === tail) this.statusWork.delete(linkId);
+    });
+    return run;
+  }
+  async showProgress(linkId, chatId, frame) {
+    const closedAt = this.progressClosedAt[linkId] ?? 0;
+    if (Date.now() - closedAt < 2e3) return;
+    const existing = this.placeholders[linkId] ?? await this.storage.get(`placeholder:${linkId}`);
     if (existing != null) {
-      const edited = await editMessageText(this.env.BOT_TOKEN, link.chatJid, existing, frame, true);
-      if (!edited.ok && edited.status === 400) {
-        delete this.placeholders[linkId];
+      this.placeholders[linkId] = existing;
+      const edited = await editMessageText(this.env.BOT_TOKEN, chatId, existing, frame, true);
+      if (edited.ok || edited.status === 400 && /not modified/i.test(edited.description ?? "")) {
+        await this.storage.put(`placeholder:${linkId}`, existing);
+        return;
       }
-      return json({ success: true });
+      await this.clearPlaceholder(linkId);
     }
-    const placeholder = await sendMessage(this.env.BOT_TOKEN, link.chatJid, frame, true);
+    const placeholder = await sendMessage(this.env.BOT_TOKEN, chatId, frame, true);
     const created = placeholder.result;
     if (created?.message_id != null) {
       this.placeholders[linkId] = created.message_id;
       await this.storage.put(`placeholder:${linkId}`, created.message_id);
     }
-    return json({ success: true });
   }
   async clearPlaceholder(linkId) {
     const messageId = this.placeholders[linkId] ?? await this.storage.get(`placeholder:${linkId}`);
@@ -744,6 +763,7 @@ var TgSession = class extends DurableObject {
     if (messageId != null && chat) {
       await deleteMessage(this.env.BOT_TOKEN, chat, messageId);
     }
+    this.progressClosedAt[linkId] = Date.now();
     delete this.placeholders[linkId];
     await this.storage.delete(`placeholder:${linkId}`);
   }
