@@ -533,7 +533,13 @@ var TgSession = class extends DurableObject {
     if (poll !== this.pollGen[linkId]) {
       return agentError(409, 1752041, "A newer poll replaced this one", "Run one poll at a time for each agent");
     }
-    if (!rows.length) return new Response(null, { status: 204 });
+    if (!rows.length) {
+      return json({
+        object: "whatsapp_agent_platform",
+        entry: [],
+        next_offset: cursor
+      });
+    }
     if (bindActive) {
       this.binds[linkId] = { ...entry, bindCursor: null };
       await this.storage.put("binds", this.binds);
