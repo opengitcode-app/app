@@ -127,6 +127,28 @@ var InboundQueue = class {
   }
 };
 
+// src/render.ts
+var escapeHtml = /* @__PURE__ */ __name((s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"), "escapeHtml");
+function waToTelegramHtml(md) {
+  return md.split(/(```[\s\S]*?```)/g).map((part) => {
+    if (part.startsWith("```") && part.endsWith("```") && part.length >= 6) {
+      const inner = part.slice(3, -3).replace(/^[\w+-]*\n/, "").replace(/\n$/, "");
+      return `<pre>${escapeHtml(inner)}</pre>`;
+    }
+    return part.split(/(`[^`\n]*`)/g).map((seg) => {
+      if (seg.length >= 2 && seg.startsWith("`") && seg.endsWith("`")) {
+        return `<code>${escapeHtml(seg.slice(1, -1))}</code>`;
+      }
+      return escapeHtml(seg).replace(/\*([^*\n]+)\*/g, "<b>$1</b>").replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s).,!?:;])/g, "$1<i>$2</i>").replace(/~([^~\n]+)~/g, "<s>$1</s>");
+    }).join("");
+  }).join("");
+}
+__name(waToTelegramHtml, "waToTelegramHtml");
+function stripWaMarkup(md) {
+  return md.replace(/```[\w+-]*\n?([\s\S]*?)```/g, "$1").replace(/`([^`\n]*)`/g, "$1").replace(/\*([^*\n]+)\*/g, "$1").replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s).,!?:;])/g, "$1$2").replace(/~([^~\n]+)~/g, "$1");
+}
+__name(stripWaMarkup, "stripWaMarkup");
+
 // src/telegram.ts
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -168,15 +190,38 @@ async function getMe(token) {
   return result?.id && result.username ? { id: result.id, username: result.username } : null;
 }
 __name(getMe, "getMe");
-async function sendMessage(token, chatId, text) {
-  return callBot(token, "sendMessage", { chat_id: chatId, text: text.slice(0, 4096) });
+var RICH_LIMIT = 3800;
+async function sendMessage(token, chatId, text, rich = false) {
+  if (!rich) return callBot(token, "sendMessage", { chat_id: chatId, text: text.slice(0, 4096) });
+  const html = waToTelegramHtml(text);
+  if (html.length <= RICH_LIMIT) {
+    const res = await callBot(token, "sendMessage", {
+      chat_id: chatId,
+      text: html,
+      parse_mode: "HTML",
+      link_preview_options: { is_disabled: true }
+    });
+    if (res.ok || res.status !== 400) return res;
+  }
+  return callBot(token, "sendMessage", { chat_id: chatId, text: stripWaMarkup(text).slice(0, 4096) });
 }
 __name(sendMessage, "sendMessage");
-async function editMessageText(token, chatId, messageId, text) {
+async function editMessageText(token, chatId, messageId, text, rich = false) {
+  const plain = { chat_id: chatId, message_id: messageId, text: text.slice(0, 4096) };
+  if (!rich) return callBot(token, "editMessageText", plain);
+  const html = waToTelegramHtml(text);
+  if (html.length <= RICH_LIMIT) {
+    const res = await callBot(token, "editMessageText", {
+      ...plain,
+      text: html,
+      parse_mode: "HTML",
+      link_preview_options: { is_disabled: true }
+    });
+    if (res.ok || res.status !== 400) return res;
+  }
   return callBot(token, "editMessageText", {
-    chat_id: chatId,
-    message_id: messageId,
-    text: text.slice(0, 4096)
+    ...plain,
+    text: stripWaMarkup(text).slice(0, 4096)
   });
 }
 __name(editMessageText, "editMessageText");
@@ -622,7 +667,7 @@ var TgSession = class extends DurableObject {
         "This link has no chat yet; the user must /start the bot first"
       );
     }
-    const sent = await sendMessage(this.env.BOT_TOKEN, target, text);
+    const sent = await sendMessage(this.env.BOT_TOKEN, target, text, true);
     if (!sent.ok) {
       if (sent.status === 429) {
         return agentError(503, 131016, "Not accepted for delivery", "rate limited", { "Retry-After": String(sent.retryAfter ?? 3) });
@@ -675,15 +720,17 @@ var TgSession = class extends DurableObject {
     const progress = typeof body.opengitcode_progress === "string" ? body.opengitcode_progress.trim().slice(0, 2e3) : "";
     const link = this.links[linkId];
     if (!link?.chatJid) return json({ success: true });
+    const clean = progress.replace(/(^|\n)`✨\s*/g, "$1`").replace(/`([^`\n]*)`/g, (_m, inner) => `\`${inner.replace(/__/g, "_")}\``);
+    const frame = clean || "Working\u2026";
     const existing = this.placeholders[linkId];
     if (existing != null) {
-      const edited = await editMessageText(this.env.BOT_TOKEN, link.chatJid, existing, progress || "\u2728 Working\u2026");
+      const edited = await editMessageText(this.env.BOT_TOKEN, link.chatJid, existing, frame, true);
       if (!edited.ok && edited.status === 400) {
         delete this.placeholders[linkId];
       }
       return json({ success: true });
     }
-    const placeholder = await sendMessage(this.env.BOT_TOKEN, link.chatJid, progress || "\u2728 Working\u2026");
+    const placeholder = await sendMessage(this.env.BOT_TOKEN, link.chatJid, frame, true);
     const created = placeholder.result;
     if (created?.message_id != null) {
       this.placeholders[linkId] = created.message_id;
