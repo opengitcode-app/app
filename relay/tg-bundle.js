@@ -144,6 +144,13 @@ function waToTelegramHtml(md) {
   }).join("");
 }
 __name(waToTelegramHtml, "waToTelegramHtml");
+function withAgentMark(text) {
+  if (text.includes("\u2728")) return text;
+  const first = [...text][0] ?? "";
+  if (first !== "`" && /[\u{2190}-\u{2BFF}\u{1F000}-\u{1FAFF}]/u.test(first)) return text;
+  return text.startsWith("`") ? "`\u2728 " + text.slice(1) : "\u2728 " + text;
+}
+__name(withAgentMark, "withAgentMark");
 function stripWaMarkup(md) {
   return md.replace(/```[\w+-]*\n?([\s\S]*?)```/g, "$1").replace(/`([^`\n]*)`/g, "$1").replace(/\*([^*\n]+)\*/g, "$1").replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s).,!?:;])/g, "$1$2").replace(/~([^~\n]+)~/g, "$1");
 }
@@ -669,7 +676,7 @@ var TgSession = class extends DurableObject {
         "This link has no chat yet; the user must /start the bot first"
       );
     }
-    const sent = await sendMessage(this.env.BOT_TOKEN, target, text, true);
+    const sent = await sendMessage(this.env.BOT_TOKEN, target, withAgentMark(text), true);
     if (!sent.ok) {
       if (sent.status === 429) {
         return agentError(503, 131016, "Not accepted for delivery", "rate limited", { "Retry-After": String(sent.retryAfter ?? 3) });
@@ -722,8 +729,8 @@ var TgSession = class extends DurableObject {
     const progress = typeof body.opengitcode_progress === "string" ? body.opengitcode_progress.trim().slice(0, 2e3) : "";
     const link = this.links[linkId];
     if (!link?.chatJid) return json({ success: true });
-    const clean = progress.replace(/(^|\n)`✨\s*/g, "$1`").replace(/`([^`\n]*)`/g, (_m, inner) => `\`${inner.replace(/__/g, "_")}\``);
-    const frame = clean || "Working\u2026";
+    const clean = progress.replace(/`([^`\n]*)`/g, (_m, inner) => `\`${inner.replace(/__/g, "_")}\``);
+    const frame = withAgentMark(clean || "Working\u2026");
     await this.serializeStatus(linkId, () => this.showProgress(linkId, link.chatJid, frame));
     return json({ success: true });
   }
