@@ -519,7 +519,8 @@ var TgSession = class extends DurableObject {
     const poll = this.pollGen[linkId] = (this.pollGen[linkId] ?? 0) + 1;
     const entry = this.bindFor(linkId);
     const bindActive = entry.bindCursor !== null && entry.boundAt > 0 && Date.now() - entry.boundAt < BIND_CURSOR_GRACE_MS;
-    const cursor = bindActive ? entry.bindCursor : offset === null ? this.queue.maxSeq(linkId) : Math.max(offset, 0);
+    const head = this.queue.maxSeq(linkId);
+    const cursor = bindActive ? entry.bindCursor : offset === null || offset > head ? head : Math.max(offset, 0);
     const cap = limit <= 0 ? 50 : Math.min(limit, 100);
     const deadline = Date.now() + Math.min(Math.max(timeoutSec, 0), 25) * 1e3;
     let rows = this.queue.after(cursor, cap, linkId);
