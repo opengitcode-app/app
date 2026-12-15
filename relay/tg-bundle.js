@@ -9,6 +9,8 @@ function parseChatCommand(text) {
   switch (text.trim().toLowerCase()) {
     case "/wake":
       return { action: "wake" };
+    case "/link":
+      return { action: "link" };
     case "/sleep":
       return { action: "sleep" };
     case "/autowake":
@@ -38,8 +40,13 @@ var InboundQueue = class {
       event_type TEXT NOT NULL,
       notified INTEGER NOT NULL DEFAULT 0,
       link_id TEXT,
+      context_id TEXT,
       UNIQUE (account, wa_message_id)
     )`);
+    try {
+      storage.sql.exec("ALTER TABLE inbound_message ADD COLUMN context_id TEXT");
+    } catch {
+    }
     storage.sql.exec("CREATE INDEX IF NOT EXISTS inbound_link_seq ON inbound_message (link_id, seq)");
     storage.sql.exec("CREATE INDEX IF NOT EXISTS inbound_unnotified ON inbound_message (seq) WHERE notified = 0");
     storage.sql.exec(`CREATE TABLE IF NOT EXISTS seen_update (
@@ -61,15 +68,16 @@ var InboundQueue = class {
     let inserted = 0;
     for (const row of rows) {
       const result = this.storage.sql.exec(
-        `INSERT INTO inbound_message (account, wa_message_id, chat_jid, text, message_ts, event_type, link_id)
-         VALUES (?, ?, ?, ?, ?, 'notify', ?)
+        `INSERT INTO inbound_message (account, wa_message_id, chat_jid, text, message_ts, event_type, link_id, context_id)
+         VALUES (?, ?, ?, ?, ?, 'notify', ?, ?)
          ON CONFLICT (account, wa_message_id) DO NOTHING RETURNING seq`,
         account,
         row.id,
         row.chat,
         row.text,
         row.ts,
-        row.linkId
+        row.linkId,
+        row.contextId ?? null
       );
       inserted += result.toArray().length;
     }
@@ -77,7 +85,7 @@ var InboundQueue = class {
   }
   after(seq, limit, linkId) {
     return this.storage.sql.exec(
-      "SELECT seq, account, wa_message_id, chat_jid, text, message_ts FROM inbound_message WHERE seq > ? AND link_id = ? ORDER BY seq LIMIT ?",
+      "SELECT seq, account, wa_message_id, chat_jid, text, message_ts, context_id FROM inbound_message WHERE seq > ? AND link_id = ? ORDER BY seq LIMIT ?",
       seq,
       linkId,
       limit
@@ -96,7 +104,7 @@ var InboundQueue = class {
   }
   unnotified(limit = 50, linkId) {
     return this.storage.sql.exec(
-      "SELECT seq, account, wa_message_id, chat_jid, text, message_ts FROM inbound_message WHERE notified = 0 AND link_id = ? ORDER BY seq LIMIT ?",
+      "SELECT seq, account, wa_message_id, chat_jid, text, message_ts, context_id FROM inbound_message WHERE notified = 0 AND link_id = ? ORDER BY seq LIMIT ?",
       linkId,
       limit
     ).toArray();
@@ -198,21 +206,34 @@ async function getMe(token) {
 }
 __name(getMe, "getMe");
 var RICH_LIMIT = 3800;
-async function sendMessage(token, chatId, text, rich = false) {
-  if (!rich) return callBot(token, "sendMessage", { chat_id: chatId, text: text.slice(0, 4096) });
+async function sendMessage(token, chatId, text, rich = false, replyMarkup) {
+  const markup = replyMarkup ? { reply_markup: replyMarkup } : {};
+  if (!rich) return callBot(token, "sendMessage", { chat_id: chatId, text: text.slice(0, 4096), ...markup });
   const html = waToTelegramHtml(text);
   if (html.length <= RICH_LIMIT) {
     const res = await callBot(token, "sendMessage", {
       chat_id: chatId,
       text: html,
       parse_mode: "HTML",
-      link_preview_options: { is_disabled: true }
+      link_preview_options: { is_disabled: true },
+      ...markup
     });
     if (res.ok || res.status !== 400) return res;
   }
-  return callBot(token, "sendMessage", { chat_id: chatId, text: stripWaMarkup(text).slice(0, 4096) });
+  return callBot(token, "sendMessage", { chat_id: chatId, text: stripWaMarkup(text).slice(0, 4096), ...markup });
 }
 __name(sendMessage, "sendMessage");
+async function answerCallbackQuery(token, callbackQueryId, text) {
+  return callBot(token, "answerCallbackQuery", {
+    callback_query_id: callbackQueryId,
+    text: text.slice(0, 200)
+  });
+}
+__name(answerCallbackQuery, "answerCallbackQuery");
+async function clearKeyboard(token, chatId, messageId) {
+  return callBot(token, "editMessageReplyMarkup", { chat_id: chatId, message_id: messageId });
+}
+__name(clearKeyboard, "clearKeyboard");
 async function editMessageText(token, chatId, messageId, text, rich = false) {
   const plain = { chat_id: chatId, message_id: messageId, text: text.slice(0, 4096) };
   if (!rich) return callBot(token, "editMessageText", plain);
@@ -337,6 +358,19 @@ async function edgePower(env, action, requestId, linkId, enabled) {
 }
 __name(edgePower, "edgePower");
 var BIND_CURSOR_GRACE_MS = 5 * 6e4;
+var PERM_TTL_MS = 10 * 6e4;
+var PERM_EMOJI = { once: "\u{1F44D}", always: "\u2705", reject: "\u{1F44E}" };
+var PERM_CHOICE_TEXT = {
+  once: "Approved once",
+  always: "Approved always",
+  reject: "Rejected"
+};
+function randomHex(bytes) {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+__name(randomHex, "randomHex");
 var TgSession = class extends DurableObject {
   static {
     __name(this, "TgSession");
@@ -433,6 +467,8 @@ var TgSession = class extends DurableObject {
     if (!update || typeof update.update_id !== "number") return json({ ok: true });
     if (this.queue.seenBefore(update.update_id)) return json({ ok: true, duplicate: true });
     await this.loadLinks();
+    const callback = update.callback_query;
+    if (callback) return this.handlePermissionCallback(update.update_id, callback);
     const msg = update.message;
     const chatId = msg?.chat?.id;
     const text = typeof msg?.text === "string" ? msg.text : "";
@@ -469,12 +505,19 @@ var TgSession = class extends DurableObject {
       await this.handleChatCommand(link, command, chat);
       return json({ ok: true, handled: "chat_command" });
     }
+    const inserted = await this.queueAndWake(link, chat, {
+      id: String(msg?.message_id ?? update.update_id),
+      text,
+      ts: msg?.date ?? Math.floor(Date.now() / 1e3)
+    });
+    return json({ ok: true, queued: inserted });
+  }
+  /** Queue one inbound row and run the wake decision exactly once for it. */
+  async queueAndWake(link, chat, row) {
     await this.ensureBot();
     const inserted = this.queue.record(this.botId, [{
-      id: String(msg?.message_id ?? update.update_id),
+      ...row,
       chat,
-      text,
-      ts: msg?.date ?? Math.floor(Date.now() / 1e3),
       linkId: link.linkId
     }]);
     if (inserted > 0) {
@@ -485,7 +528,84 @@ var TgSession = class extends DurableObject {
         if (alarm === null) await this.storage.setAlarm(Date.now() + 12e4);
       }
     }
-    return json({ ok: true, queued: inserted });
+    return inserted;
+  }
+  /** Inline approve/deny tap → queue the WA reaction emoji quoting the card. */
+  async handlePermissionCallback(updateId, callback) {
+    this.queue.markSeen(updateId);
+    const toast = /* @__PURE__ */ __name(async (text) => {
+      if (callback.id) await answerCallbackQuery(this.env.BOT_TOKEN, callback.id, text);
+    }, "toast");
+    const match = /^perm:([0-9a-f]{12}):(once|always|reject)$/.exec(callback.data ?? "");
+    if (!match) {
+      await toast("Unknown action.");
+      return json({ ok: true });
+    }
+    const [, token, choice] = match;
+    const entry = await this.storage.get(`perm:${token}`);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      if (entry) await this.storage.delete(`perm:${token}`);
+      console.log(JSON.stringify({ event: "perm.expired", link_id: entry?.linkId ?? null, request_id: entry?.requestId ?? null }));
+      await toast("This approval expired. Check the workspace.");
+      return json({ ok: true, expired: true });
+    }
+    if (String(callback.message?.chat?.id ?? "") !== entry.chat || String(callback.from?.id ?? "") !== entry.chat) {
+      console.log(JSON.stringify({ event: "perm.rejected_tapper", link_id: entry.linkId, request_id: entry.requestId }));
+      await toast("Not your approval.");
+      return json({ ok: true });
+    }
+    await this.storage.delete(`perm:${token}`);
+    const link = this.links[entry.linkId];
+    if (link) {
+      await this.queueAndWake(link, entry.chat, {
+        id: `cb-${updateId}`,
+        text: PERM_EMOJI[choice],
+        ts: Math.floor(Date.now() / 1e3),
+        contextId: entry.wamid
+      });
+    }
+    if (entry.messageId != null) {
+      await clearKeyboard(this.env.BOT_TOKEN, entry.chat, entry.messageId);
+    }
+    console.log(JSON.stringify({ event: "perm.callback", choice, link_id: entry.linkId, request_id: entry.requestId }));
+    await toast(PERM_CHOICE_TEXT[choice]);
+    return json({ ok: true, handled: "permission_callback", choice });
+  }
+  permTtlMs() {
+    const parsed = Number(this.env.PERM_TTL_MS);
+    return parsed > 0 ? parsed : PERM_TTL_MS;
+  }
+  /** Cron sweep: permission cards nobody answered deny instead of stranding. */
+  async expirePermissions() {
+    let swept = 0;
+    for (const [name, entry] of await this.storage.list({ prefix: "perm:" })) {
+      if (!entry || entry.expiresAt > Date.now()) continue;
+      await this.storage.delete(name);
+      const link = this.links[entry.linkId];
+      if (link) {
+        await this.queueAndWake(link, entry.chat, {
+          id: `perm-timeout-${name.slice("perm:".length)}`,
+          text: PERM_EMOJI.reject,
+          ts: Math.floor(Date.now() / 1e3),
+          contextId: entry.wamid
+        });
+      }
+      if (entry.messageId != null) {
+        await clearKeyboard(this.env.BOT_TOKEN, entry.chat, entry.messageId);
+      }
+      console.log(JSON.stringify({ event: "perm.timeout_deny", link_id: entry.linkId, request_id: entry.requestId }));
+      swept++;
+    }
+    return swept;
+  }
+  /** Self-register the webhook (mode code_only deploys have no token in Edge). */
+  async registerWebhook(origin) {
+    const res = await callBot(this.env.BOT_TOKEN, "setWebhook", {
+      url: `${origin}/webhook`,
+      secret_token: this.env.WEBHOOK_SECRET,
+      allowed_updates: ["message", "callback_query"]
+    });
+    return json({ ok: res.ok, description: res.description ?? null });
   }
   /** Wake the link's workspace on inbound traffic; throttled per link (90 s). */
   async autoWake(link, chat) {
@@ -502,6 +622,16 @@ var TgSession = class extends DurableObject {
     await sendMessage(this.env.BOT_TOKEN, chat, powerFailureText(result));
   }
   async handleChatCommand(link, command, chat) {
+    console.log(JSON.stringify({ event: "chat.command", action: command.action, link_id: link.linkId }));
+    if (command.action === "link") {
+      await sendMessage(
+        this.env.BOT_TOKEN,
+        chat,
+        withAgentMark(link.workspaceId ? `Linked workspace: ${link.workspaceId}. Prompts here drive that workspace; manage links in the dashboard.` : "No workspace is linked yet. Link one from the dashboard, then send /link again."),
+        true
+      );
+      return;
+    }
     const requestId = crypto.randomUUID();
     const action = command.action === "auto_wake" && command.enabled !== void 0 ? "set_auto_wake" : command.action;
     const result = await edgePower(
@@ -528,7 +658,7 @@ var TgSession = class extends DurableObject {
     } else {
       reply = "Done.";
     }
-    await sendMessage(this.env.BOT_TOKEN, chat, reply);
+    await sendMessage(this.env.BOT_TOKEN, chat, withAgentMark(reply), true);
   }
   /** Alarm: rows sat unclaimed. Auto-wake links retry; manual links get told. */
   async alarm() {
@@ -618,7 +748,8 @@ var TgSession = class extends DurableObject {
                   id: row.wa_message_id,
                   timestamp: String(row.message_ts),
                   type: "text",
-                  text: { body: row.text }
+                  text: { body: row.text },
+                  ...row.context_id ? { context: { id: row.context_id } } : {}
                 })),
                 statuses: []
               }
@@ -676,7 +807,17 @@ var TgSession = class extends DurableObject {
         "This link has no chat yet; the user must /start the bot first"
       );
     }
-    const sent = await sendMessage(this.env.BOT_TOKEN, target, withAgentMark(text), true);
+    const permRaw = body.opengitcode_permission?.request_id;
+    const permRequestId = typeof permRaw === "string" && permRaw.length > 0 && permRaw.length <= 200 ? permRaw : "";
+    const permToken = permRequestId ? randomHex(6) : "";
+    const replyMarkup = permRequestId ? {
+      inline_keyboard: [[
+        { text: "\u{1F44D} Once", callback_data: `perm:${permToken}:once` },
+        { text: "\u2705 Always", callback_data: `perm:${permToken}:always` },
+        { text: "\u{1F44E} Reject", callback_data: `perm:${permToken}:reject` }
+      ]]
+    } : void 0;
+    const sent = await sendMessage(this.env.BOT_TOKEN, target, withAgentMark(text), true, replyMarkup);
     if (!sent.ok) {
       if (sent.status === 429) {
         return agentError(503, 131016, "Not accepted for delivery", "rate limited", { "Retry-After": String(sent.retryAfter ?? 3) });
@@ -690,11 +831,23 @@ var TgSession = class extends DurableObject {
       );
     }
     const result = sent.result;
+    const wamid = result?.message_id != null ? `wamid.tg-${result.message_id}` : `wamid.tg-${Date.now()}`;
+    if (permRequestId) {
+      await this.storage.put(`perm:${permToken}`, {
+        requestId: permRequestId,
+        chat: target,
+        wamid,
+        messageId: result?.message_id ?? null,
+        linkId,
+        expiresAt: Date.now() + this.permTtlMs()
+      });
+      console.log(JSON.stringify({ event: "perm.sent", link_id: linkId, request_id: permRequestId }));
+    }
     await this.clearPlaceholder(linkId);
     return json({
       messaging_product: "whatsapp",
       contacts: [{ wa_id: `user:${target}` }],
-      messages: [{ id: result?.message_id != null ? `wamid.tg-${result.message_id}` : `wamid.tg-${Date.now()}` }]
+      messages: [{ id: wamid }]
     });
   }
   async agentStatus(body, presented) {
@@ -835,6 +988,7 @@ var TgSession = class extends DurableObject {
     this.placeholders = {};
     await this.storage.put("binds", this.binds);
     await this.storage.deleteAll({ prefix: "placeholder:" });
+    await this.storage.deleteAll({ prefix: "perm:" });
     return json({ ok: true, note: "queue and binds cleared; links registry kept" });
   }
   async linksSync(body) {
@@ -919,6 +1073,7 @@ var TgSession = class extends DurableObject {
     await this.loadLinks();
     const trimmed = this.queue.trim();
     this.queue.trimSeen();
+    const permExpired = await this.expirePermissions();
     const info = await callBot(this.env.BOT_TOKEN, "getWebhookInfo");
     const result = info.result ?? {};
     if (info.ok && (!result.url || result.last_error_message)) {
@@ -928,7 +1083,7 @@ var TgSession = class extends DurableObject {
         last_error: result.last_error_message ?? null
       }));
     }
-    return json({ ok: true, trimmed, webhook_ok: Boolean(info.ok && result.url) });
+    return json({ ok: true, trimmed, perm_expired: permExpired, webhook_ok: Boolean(info.ok && result.url) });
   }
 };
 var index_default = {
@@ -970,6 +1125,9 @@ var index_default = {
           return json({ ok: true, idle: true });
         case "/catchup":
           return stub.catchup();
+        case "/register-webhook":
+          if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
+          return stub.registerWebhook(url.origin);
         case "/inject": {
           if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
           return stub.ingest(await req.json().catch(() => null));
