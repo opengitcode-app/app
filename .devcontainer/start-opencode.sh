@@ -43,7 +43,8 @@ export OPENCODE_PASSWORD="$PASSWORD"
 # ---------------------------------------------------------------------------
 WA_DIR="$XDG_DATA_HOME/wa"
 WA_CONFIG="$WA_DIR/config.json"
-WA_APPLIED="$WA_DIR/applied"          # sha256 of "<relayUrl>|<token>"
+WA_APPLIED="$WA_DIR/applied"          # sha256 of the relay list
+WA_RELAYS="$WA_DIR/relays.json"        # [{baseUrl,token,provider,linkId}] handed to the client
 WA_KEY="$HOME/.config/opencode/whatsapp-agent.key"
 WA_OPENCODE_JSON="$HOME/.config/opencode/opencode.json"
 WA_CLIENT_DIR="$XDG_DATA_HOME/wa-client"
@@ -51,7 +52,7 @@ WA_CLIENT_STATE="$XDG_DATA_HOME/wa-client-state"
 WA_FUNCTIONS_URL="${WA_FUNCTIONS_URL:-https://jflpqcngrardxkffpwgm.supabase.co/functions/v1}"
 WA_CLIENT_SHA="f70b16d41055fece5f90b0ff8713f7a59aa1a598"
 WA_CLIENT_RAW="https://raw.githubusercontent.com/DanManN/opencode-whatsapp/${WA_CLIENT_SHA}"
-WA_CLIENT_REV="${WA_CLIENT_SHA}+correlation.40"
+WA_CLIENT_REV="${WA_CLIENT_SHA}+multirelay.6"
 WA_WATCH_INTERVAL="${WA_WATCH_INTERVAL:-60}"
 KEEPALIVE_PLUGIN_RAW="https://raw.githubusercontent.com/opengitcode-app/opencode-github-codespace-keepalive/main/plugins/keepalive.js"
 KEEPALIVE_PLUGIN="$HOME/.config/opencode/plugins/keepalive.js"
@@ -90,12 +91,39 @@ write_if_changed() { # $1 = path, stdin = content
 }
 
 # Applies config.json to the files OpenCode and the plugin actually read.
+# One entry per active link: the client polls every relay so either chat can
+# drive the workspace, and replies go back to the chat they came from.
 wa_apply() {
-  local relay="" token=""
+  local relays="[]" relay="" token=""
   if [ -f "$WA_CONFIG" ]; then
-    relay=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("relayUrl") or "")' "$WA_CONFIG" 2>/dev/null || true)
-    token=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("token") or "")' "$WA_CONFIG" 2>/dev/null || true)
+    relays=$(python3 - "$WA_CONFIG" <<'PY' 2>/dev/null || echo '[]'
+import json, sys
+
+cfg = json.load(open(sys.argv[1]))
+rows = cfg.get("relays")
+if not rows and cfg.get("relayUrl") and cfg.get("token"):
+    # Old config shape: one relay, exposed under the legacy pair.
+    rows = [{"relayUrl": cfg["relayUrl"], "token": cfg["token"]}]
+out = [
+    {
+        "baseUrl": row.get("relayUrl") or row.get("baseUrl"),
+        "token": row.get("token"),
+        "provider": row.get("provider"),
+        "linkId": row.get("linkId"),
+    }
+    for row in rows or []
+    if (row.get("relayUrl") or row.get("baseUrl")) and row.get("token")
+]
+print(json.dumps(out, separators=(",", ":")))
+PY
+)
+    [ -n "$relays" ] || relays="[]"
+    relay=$(printf '%s' "$relays" | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r[0]["baseUrl"] if r else "")' 2>/dev/null || true)
+    token=$(printf '%s' "$relays" | python3 -c 'import json,sys; r=json.load(sys.stdin); print(r[0]["token"] if r else "")' 2>/dev/null || true)
   fi
+
+  printf '%s' "$relays" | write_if_changed "$WA_RELAYS"
+  chmod 600 "$WA_RELAYS"
 
   if [ -n "$token" ]; then
     printf '%s' "$token" | write_if_changed "$WA_KEY"
@@ -105,7 +133,7 @@ wa_apply() {
     rm -f "$WA_KEY"
   fi
 
-  printf '%s|%s' "$relay" "$token" | sha256sum | cut -d' ' -f1 | write_if_changed "$WA_APPLIED"
+  printf '%s' "$relays" | sha256sum | cut -d' ' -f1 | write_if_changed "$WA_APPLIED"
   chmod 600 "$WA_APPLIED"
 
   WA_RELAY_URL="$relay"
@@ -287,8 +315,9 @@ start_serve() {
   fi
 
   local prefix=""
-  if [ -n "${WA_RELAY_URL:-}" ]; then
-    prefix="WHATSAPP_AGENT_BASE_URL=$WA_RELAY_URL "
+  if [ -n "${WA_RELAY_URL:-}" ] && [ -f "$WA_RELAYS" ]; then
+    # The file carries every active relay; BASE_URL stays for one-relay clients.
+    prefix="WHATSAPP_AGENT_RELAYS='$WA_RELAYS' WHATSAPP_AGENT_BASE_URL=$WA_RELAY_URL "
   fi
 
   # exec: the pane process becomes opencode itself, so nothing is left behind
