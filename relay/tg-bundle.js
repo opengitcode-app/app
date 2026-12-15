@@ -358,6 +358,7 @@ async function edgePower(env, action, requestId, linkId, enabled) {
 }
 __name(edgePower, "edgePower");
 var BIND_CURSOR_GRACE_MS = 5 * 6e4;
+var PLACEHOLDER_TTL_MS = 10 * 6e4;
 var PERM_TTL_MS = 10 * 6e4;
 var PERM_EMOJI = { once: "\u{1F44D}", always: "\u2705", reject: "\u{1F44E}" };
 var PERM_CHOICE_TEXT = {
@@ -905,7 +906,10 @@ var TgSession = class extends DurableObject {
       this.placeholders[linkId] = existing;
       const edited = await editMessageText(this.env.BOT_TOKEN, chatId, existing, frame, true);
       if (edited.ok || edited.status === 400 && /not modified/i.test(edited.description ?? "")) {
-        await this.storage.put(`placeholder:${linkId}`, existing);
+        await this.storage.put({
+          [`placeholder:${linkId}`]: existing,
+          [`placeholderAt:${linkId}`]: Date.now()
+        });
         return;
       }
       await this.clearPlaceholder(linkId);
@@ -914,7 +918,10 @@ var TgSession = class extends DurableObject {
     const created = placeholder.result;
     if (created?.message_id != null) {
       this.placeholders[linkId] = created.message_id;
-      await this.storage.put(`placeholder:${linkId}`, created.message_id);
+      await this.storage.put({
+        [`placeholder:${linkId}`]: created.message_id,
+        [`placeholderAt:${linkId}`]: Date.now()
+      });
     }
   }
   async clearPlaceholder(linkId) {
@@ -926,6 +933,7 @@ var TgSession = class extends DurableObject {
     this.progressClosedAt[linkId] = Date.now();
     delete this.placeholders[linkId];
     await this.storage.delete(`placeholder:${linkId}`);
+    await this.storage.delete(`placeholderAt:${linkId}`);
   }
   // ---------- management ----------
   async health() {
@@ -987,7 +995,7 @@ var TgSession = class extends DurableObject {
     this.binds = {};
     this.placeholders = {};
     await this.storage.put("binds", this.binds);
-    await this.storage.deleteAll({ prefix: "placeholder:" });
+    await this.storage.deleteAll({ prefix: "placeholder" });
     await this.storage.deleteAll({ prefix: "perm:" });
     return json({ ok: true, note: "queue and binds cleared; links registry kept" });
   }
@@ -1073,6 +1081,15 @@ var TgSession = class extends DurableObject {
     await this.loadLinks();
     const trimmed = this.queue.trim();
     this.queue.trimSeen();
+    const ttl = Number(this.env.PLACEHOLDER_TTL_MS) || PLACEHOLDER_TTL_MS;
+    let placeholdersExpired = 0;
+    for (const linkId of Object.keys(this.links)) {
+      const at = await this.storage.get(`placeholderAt:${linkId}`);
+      if (at && Date.now() - at > ttl) {
+        await this.clearPlaceholder(linkId);
+        placeholdersExpired++;
+      }
+    }
     const permExpired = await this.expirePermissions();
     const info = await callBot(this.env.BOT_TOKEN, "getWebhookInfo");
     const result = info.result ?? {};
@@ -1083,7 +1100,7 @@ var TgSession = class extends DurableObject {
         last_error: result.last_error_message ?? null
       }));
     }
-    return json({ ok: true, trimmed, perm_expired: permExpired, webhook_ok: Boolean(info.ok && result.url) });
+    return json({ ok: true, trimmed, perm_expired: permExpired, placeholders_expired: placeholdersExpired, webhook_ok: Boolean(info.ok && result.url) });
   }
 };
 var index_default = {
