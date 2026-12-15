@@ -266,9 +266,16 @@ function presentedBearer(url, req) {
   return url.searchParams.get("s");
 }
 __name(presentedBearer, "presentedBearer");
+function secretEquals(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+__name(secretEquals, "secretEquals");
 function authorized(url, req, env) {
   const presented = presentedBearer(url, req);
-  return Boolean(presented) && (presented === env.BEARER_TOKEN || Boolean(env.CONNECTION_TOKEN) && presented === env.CONNECTION_TOKEN);
+  return Boolean(presented) && (secretEquals(presented, env.BEARER_TOKEN) || Boolean(env.CONNECTION_TOKEN) && secretEquals(presented, env.CONNECTION_TOKEN));
 }
 __name(authorized, "authorized");
 function json(data, status = 200) {
@@ -359,6 +366,7 @@ async function edgePower(env, action, requestId, linkId, enabled) {
 __name(edgePower, "edgePower");
 var BIND_CURSOR_GRACE_MS = 5 * 6e4;
 var PLACEHOLDER_TTL_MS = 10 * 6e4;
+var RATE_LIMIT_PER_MIN = 60;
 var PERM_TTL_MS = 10 * 6e4;
 var PERM_EMOJI = { once: "\u{1F44D}", always: "\u2705", reject: "\u{1F44E}" };
 var PERM_CHOICE_TEXT = {
@@ -395,6 +403,20 @@ var TgSession = class extends DurableObject {
     this.env = env;
     this.queue = new InboundQueue(state.storage);
     this.storage = state.storage;
+  }
+  /** Fixed-window per-chat counter persisted in DO storage. */
+  async rateLimited(chat) {
+    const cap = Number(this.env.RATE_LIMIT_PER_MIN) || RATE_LIMIT_PER_MIN;
+    const windowStart = Math.floor(Date.now() / 6e4) * 6e4;
+    const key = `rl:${chat}`;
+    const current = await this.storage.get(key);
+    if (!current || current.window !== windowStart) {
+      await this.storage.put(key, { window: windowStart, count: 1 });
+      return false;
+    }
+    const count = current.count + 1;
+    await this.storage.put(key, { window: windowStart, count });
+    return count > cap;
   }
   // ---------- identity ----------
   async ensureBot() {
@@ -499,6 +521,11 @@ var TgSession = class extends DurableObject {
         this.queue.markSeen(update.update_id);
         return json({ ok: true, dropped: "not_allowlisted" });
       }
+    }
+    if (await this.rateLimited(chat)) {
+      console.log(JSON.stringify({ event: "ingest.rate_limited", chat, update_id: update.update_id }));
+      this.queue.markSeen(update.update_id);
+      return json({ ok: true, dropped: "rate_limited" });
     }
     this.queue.markSeen(update.update_id);
     const command = parseChatCommand(text);
@@ -1115,7 +1142,7 @@ var index_default = {
       const stub = env.TG.get(env.TG.idFromName(env.DO_NAME?.trim() || "smoke"));
       if (url.pathname === "/webhook") {
         if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
-        if (req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== env.WEBHOOK_SECRET) {
+        if (!secretEquals(req.headers.get("X-Telegram-Bot-Api-Secret-Token"), env.WEBHOOK_SECRET)) {
           return json({ ok: false, error: "unauthorized" }, 401);
         }
         return stub.ingest(await req.json().catch(() => null));
