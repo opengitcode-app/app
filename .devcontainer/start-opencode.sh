@@ -3,15 +3,12 @@ set -eu
 
 PORT=4096
 SECRET_NAME="${OPENCODE_SECRET_NAME:-OPENCODE_PASSWORD}"
-PASSWORD="${!SECRET_NAME:-}"
+PASSWORD="${!SECRET_NAME:-${OPENCODE_SERVER_PASSWORD:-}}"
 
 export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 export XDG_DATA_HOME=/workspaces/.opencode-persistent
 
-# The dashboard drives plugins over RPC on the public port.
-# The port is public; the OpenCode password remains the auth gate.
-# CORS is set with the CLI flag because `server.cors` in config is not applied
-# (observed on 2.2.7); the flag is verified working through 2.4.5.
+# CORS via CLI flag: server.cors config is not applied (<=2.4.5).
 CORS_ORIGIN="https://opengitcode-app.github.io"
 
 if [ -z "$PASSWORD" ]; then
@@ -21,26 +18,8 @@ fi
 
 export OPENCODE_PASSWORD="$PASSWORD"
 
-# ---------------------------------------------------------------------------
-# WhatsApp channel (slice 6)
-#
-# Four independent pieces, all repaired here at every boot:
-#   1. config  — { relayUrl, token } fetched from wa-config with this
-#                workspace's own password (binding enforced server-side).
-#   2. client  — the Agent-Platform plugin, pinned to a commit and installed
-#                into a persistent directory (a local plugin package, the shape
-#                proven live; no registry, no git clone at boot).
-#   3. watcher — re-fetches every WA_WATCH_INTERVAL and restarts the server when
-#                the relay/token changed or the server died. This is what makes
-#                bind / rebind / revoke apply without a manual restart, and what
-#                disables the client when this workspace stops being bound.
-#   4. warm-up — OpenCode initializes plugins lazily (first plugin RPC or tool
-#                run); a workspace used only through WhatsApp never triggers
-#                either, so start_serve fires the dashboard's keepalive RPC.
-#
-# Nothing here may block boot: a failed fetch or download is logged and the
-# workspace still starts.
-# ---------------------------------------------------------------------------
+# Chat connectors (WhatsApp/Telegram): config fetch, pinned client install,
+# binding watcher, plugin warm-up — repaired at boot; failures never block boot.
 WA_DIR="$XDG_DATA_HOME/wa"
 WA_CONFIG="$WA_DIR/config.json"
 WA_APPLIED="$WA_DIR/applied"          # sha256 of the relay list
@@ -52,7 +31,7 @@ WA_CLIENT_STATE="$XDG_DATA_HOME/wa-client-state"
 WA_FUNCTIONS_URL="${WA_FUNCTIONS_URL:-https://jflpqcngrardxkffpwgm.supabase.co/functions/v1}"
 WA_CLIENT_SHA="f70b16d41055fece5f90b0ff8713f7a59aa1a598"
 WA_CLIENT_RAW="https://raw.githubusercontent.com/DanManN/opencode-whatsapp/${WA_CLIENT_SHA}"
-WA_CLIENT_REV="${WA_CLIENT_SHA}+multirelay.6"
+WA_CLIENT_REV="${WA_CLIENT_SHA}+multirelay.10"
 WA_WATCH_INTERVAL="${WA_WATCH_INTERVAL:-60}"
 KEEPALIVE_PLUGIN_RAW="https://raw.githubusercontent.com/opengitcode-app/opencode-github-codespace-keepalive/main/plugins/keepalive.js"
 KEEPALIVE_PLUGIN="$HOME/.config/opencode/plugins/keepalive.js"
@@ -264,21 +243,13 @@ server_healthy() {
     "http://127.0.0.1:$PORT/api/info" >/dev/null 2>&1
 }
 
-# OpenCode 2.4+ initializes plugins lazily — on the first plugin RPC or tool
-# run, not at startup. A workspace used only through the WhatsApp panel never
-# triggers either, so the bridge (which reads the key once) never starts and
-# messages go unanswered. Fire the same RPC the dashboard sends when Chat
-# opens; the dispatch itself forces the registry to load, and the response is
-# irrelevant.
+# OpenCode 2.4+ loads plugins lazily; fire the dashboard keepalive RPC so the bridge starts.
 wa_warm_plugins() {
   curl -s -m 5 -u "opencode:$PASSWORD" -X POST -H "content-type: application/json" \
     -d "{}" "http://127.0.0.1:$PORT/api/rpc/keepalive/ping" >/dev/null 2>&1 || true
 }
 
-# The plugin normally arrives from postCreateCommand. An upgraded workspace
-# never re-runs postCreate, and a workspace created from an existing repo can
-# keep that repo's root devcontainer (no keepalive install), so repair it on
-# every start instead of assuming it is there.
+# Repair on every start: upgraded/existing-repo workspaces may lack the plugin.
 keepalive_install() {
   [ -s "$KEEPALIVE_PLUGIN" ] && return 0
 

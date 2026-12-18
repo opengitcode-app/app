@@ -130406,6 +130406,52 @@ var aggregateMessageKeysNotFromMe = /* @__PURE__ */ __name((keys) => {
   }
   return Object.values(keyMap);
 }, "aggregateMessageKeysNotFromMe");
+var REUPLOAD_REQUIRED_STATUS = [410, 404];
+var downloadMediaMessage = /* @__PURE__ */ __name(async (message, type, options, ctx) => {
+  const result = await downloadMsg().catch(async (error) => {
+    if (ctx && typeof error?.status === "number" && // treat errors with status as HTTP failures requiring reupload
+    REUPLOAD_REQUIRED_STATUS.includes(error.status)) {
+      ctx.logger.info({ key: message.key }, "sending reupload media request...");
+      message = await ctx.reuploadRequest(message);
+      const result2 = await downloadMsg();
+      return result2;
+    }
+    throw error;
+  });
+  return result;
+  async function downloadMsg() {
+    const mContent = extractMessageContent(message.message);
+    if (!mContent) {
+      throw new import_boom6.Boom("No message present", { statusCode: 400, data: message });
+    }
+    const contentType = getContentType(mContent);
+    let mediaType = contentType?.replace("Message", "");
+    const media = mContent[contentType];
+    if (!media || typeof media !== "object" || !("url" in media) && !("thumbnailDirectPath" in media)) {
+      throw new import_boom6.Boom(`"${contentType}" message is not a media message`);
+    }
+    let download;
+    if ("thumbnailDirectPath" in media && !("url" in media)) {
+      download = {
+        directPath: media.thumbnailDirectPath,
+        mediaKey: media.mediaKey
+      };
+      mediaType = "thumbnail-link";
+    } else {
+      download = media;
+    }
+    const stream2 = await downloadContentFromMessage(download, mediaType, options);
+    if (type === "buffer") {
+      const bufferArray = [];
+      for await (const chunk2 of stream2) {
+        bufferArray.push(chunk2);
+      }
+      return Buffer.concat(bufferArray);
+    }
+    return stream2;
+  }
+  __name(downloadMsg, "downloadMsg");
+}, "downloadMediaMessage");
 var assertMediaContent = /* @__PURE__ */ __name((content) => {
   content = extractMessageContent(content);
   const mediaContent = content?.documentMessage || content?.imageMessage || content?.videoMessage || content?.audioMessage || content?.stickerMessage;
@@ -144677,6 +144723,50 @@ function inboundText(message) {
   return content?.conversation ?? content?.extendedTextMessage?.text ?? content?.imageMessage?.caption ?? content?.documentMessage?.caption ?? "";
 }
 __name(inboundText, "inboundText");
+var MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+var DUAL_UPLOAD_ASSOCIATIONS = /* @__PURE__ */ new Set([5, 10, 19, 21, 22, 23, 24, 25]);
+var PAIRED_CHILD_MEDIA = /* @__PURE__ */ new Set([2, 4, 6, 8]);
+function isPairedMediaChild(message) {
+  const association = message.message?.messageContextInfo?.messageAssociation;
+  if (association?.parentMessageKey && DUAL_UPLOAD_ASSOCIATIONS.has(association.associationType ?? 0)) {
+    return true;
+  }
+  const content = normalizeMessageContent(message.message);
+  const node = content?.imageMessage ?? content?.videoMessage;
+  return PAIRED_CHILD_MEDIA.has(node?.contextInfo?.pairedMediaType ?? 0);
+}
+__name(isPairedMediaChild, "isPairedMediaChild");
+function inboundMedia(message) {
+  const content = normalizeMessageContent(message.message);
+  const node = content?.imageMessage ?? content?.audioMessage ?? content?.videoMessage ?? content?.documentMessage;
+  if (!node?.url) return null;
+  const kind = content?.imageMessage ? "photo" : content?.documentMessage ? "document" : content?.videoMessage ? "video" : "audio";
+  return {
+    mime: node.mimetype ?? "application/octet-stream",
+    name: content?.documentMessage?.fileName ?? null,
+    voice: Boolean(content?.audioMessage?.ptt),
+    kind,
+    seconds: content?.audioMessage?.seconds ?? content?.videoMessage?.seconds ?? null,
+    fileLength: node.fileLength ? toNumber(node.fileLength) : null,
+    stub: { key: message.key, message: content }
+  };
+}
+__name(inboundMedia, "inboundMedia");
+function mediaBody(media) {
+  const dur = media.seconds ? ` ${Math.floor(media.seconds / 60)}:${String(media.seconds % 60).padStart(2, "0")}` : "";
+  if (media.voice) return `[Voice note ${media.mime}${dur}]`;
+  switch (media.kind) {
+    case "photo":
+      return `[Photo ${media.mime}]`;
+    case "video":
+      return `[Video ${media.mime}${dur}]`;
+    case "audio":
+      return `[Audio ${media.mime}${dur}]`;
+    case "document":
+      return media.name ? `[Document ${media.name} ${media.mime}]` : `[File ${media.mime}]`;
+  }
+}
+__name(mediaBody, "mediaBody");
 function parseChatCommand(text) {
   switch (text.trim().toLowerCase()) {
     case "/wake":
@@ -144716,8 +144806,23 @@ var InboundQueue = class {
       text TEXT NOT NULL,
       message_ts INTEGER NOT NULL,
       event_type TEXT NOT NULL,
+      media_mime TEXT,
+      media_name TEXT,
+      media_voice INTEGER DEFAULT 0,
+      media_meta TEXT,
       UNIQUE (account, wa_message_id)
     )`);
+    for (const ddl of [
+      "ALTER TABLE inbound_message ADD COLUMN media_mime TEXT",
+      "ALTER TABLE inbound_message ADD COLUMN media_name TEXT",
+      "ALTER TABLE inbound_message ADD COLUMN media_voice INTEGER DEFAULT 0",
+      "ALTER TABLE inbound_message ADD COLUMN media_meta TEXT"
+    ]) {
+      try {
+        storage.sql.exec(ddl);
+      } catch {
+      }
+    }
     let added = false;
     try {
       storage.sql.exec("ALTER TABLE inbound_message ADD COLUMN notified INTEGER NOT NULL DEFAULT 0");
@@ -144769,23 +144874,31 @@ var InboundQueue = class {
         const { id, fromMe, remoteJid } = message.key;
         const chat = jidNormalizedUser(remoteJid ?? void 0);
         if (!id || sentIds.has(id) || !chat) continue;
+        if (isPairedMediaChild(message)) continue;
         const linkId = route(chat);
         if (!linkId) continue;
         const ts = toNumber(message.messageTimestamp);
         if (!Number.isSafeInteger(ts) || ts < since) continue;
         const text = inboundText(message);
-        if (!text || parseChatCommand(text)) continue;
+        const media = inboundMedia(message);
+        if (!text && !media || parseChatCommand(text)) continue;
+        const queued = media && (media.fileLength ?? 0) <= MAX_MEDIA_BYTES ? media : null;
+        const body = text || (queued ? mediaBody(queued) : "[attachment too large]");
         const result = this.storage.sql.exec(
-          `INSERT INTO inbound_message (account, wa_message_id, chat_jid, text, message_ts, event_type, from_me, link_id)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account, wa_message_id) DO NOTHING RETURNING seq`,
+          `INSERT INTO inbound_message (account, wa_message_id, chat_jid, text, message_ts, event_type, from_me, link_id, media_mime, media_name, media_voice, media_meta)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (account, wa_message_id) DO NOTHING RETURNING seq`,
           account,
           id,
           chat,
-          text,
+          body,
           ts,
           type,
           fromMe ? 1 : 0,
-          linkId
+          linkId,
+          queued?.mime ?? null,
+          queued?.name ?? null,
+          queued?.voice ? 1 : 0,
+          queued ? JSON.stringify(queued.stub) : null
         );
         inserted += result.toArray().length;
       }
@@ -144795,7 +144908,7 @@ var InboundQueue = class {
   /** Rows after a cursor, oldest first — the Agent Platform updates feed, scoped to one link. */
   after(seq, limit, linkId) {
     return this.storage.sql.exec(
-      "SELECT seq, account, wa_message_id, text, message_ts FROM inbound_message WHERE seq > ? AND link_id = ? ORDER BY seq LIMIT ?",
+      "SELECT seq, account, wa_message_id, text, message_ts, media_mime, media_name, media_voice FROM inbound_message WHERE seq > ? AND link_id = ? ORDER BY seq LIMIT ?",
       seq,
       linkId ?? "",
       limit
@@ -144810,6 +144923,13 @@ var InboundQueue = class {
   byMessageId(id, linkId) {
     return this.storage.sql.exec(
       "SELECT chat_jid, seq FROM inbound_message WHERE wa_message_id = ? AND link_id = ? ORDER BY seq DESC LIMIT 1",
+      id,
+      linkId ?? ""
+    ).toArray()[0];
+  }
+  mediaById(id, linkId) {
+    return this.storage.sql.exec(
+      "SELECT media_mime, media_meta FROM inbound_message WHERE wa_message_id = ? AND link_id = ? AND media_meta IS NOT NULL ORDER BY seq DESC LIMIT 1",
       id,
       linkId ?? ""
     ).toArray()[0];
@@ -146531,7 +146651,14 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
                   id: row.wa_message_id,
                   timestamp: String(row.message_ts),
                   type: "text",
-                  text: { body: row.text }
+                  text: { body: row.text },
+                  ...row.media_mime ? {
+                    media: {
+                      mime: row.media_mime,
+                      name: row.media_name,
+                      voice: row.media_voice === 1
+                    }
+                  } : {}
                 })),
                 statuses: []
               }
@@ -146541,6 +146668,52 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
       ],
       next_offset: rows[rows.length - 1].seq
     });
+  }
+  async agentMedia(id, presented) {
+    const linkId = await this.feedLink(presented ?? null);
+    if (!linkId) return json({ ok: false, error: "unauthorized" }, 401);
+    const row = id ? this.inbound.mediaById(id, linkId) : void 0;
+    if (!row?.media_meta || !row.media_mime) {
+      return agentError(404, 131026, "Media not found", "No attachment is queued for this message id");
+    }
+    let stub;
+    try {
+      stub = JSON.parse(row.media_meta);
+    } catch {
+      return agentError(404, 131026, "Media not found", "Attachment handle is unreadable");
+    }
+    if (!stub.message) {
+      return agentError(404, 131026, "Media not found", "Attachment handle is incomplete");
+    }
+    await this.ensureSocket();
+    const deadline = Date.now() + 8e3;
+    while (this.connection !== "open" && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    }
+    if (this.connection !== "open" || !this.sock) {
+      return agentError(503, 131016, "Not accepted for delivery", "relay socket is not connected", {
+        "Retry-After": "3"
+      });
+    }
+    const sock = this.sock;
+    try {
+      const buffer2 = await downloadMediaMessage(stub, "buffer", {}, {
+        logger: this.makeLogger(),
+        reuploadRequest: /* @__PURE__ */ __name((msg) => sock.updateMediaMessage(msg), "reuploadRequest")
+      });
+      this.log("media.served", { id, bytes: buffer2.length });
+      return new Response(new Uint8Array(buffer2), {
+        headers: { "Content-Type": row.media_mime, "Cache-Control": "private, no-store" }
+      });
+    } catch (error) {
+      this.log("media.download_failed", { id, error: String(error) });
+      return agentError(
+        410,
+        131026,
+        "Media expired",
+        "The attachment is no longer retrievable from WhatsApp; ask the sender to re-send"
+      );
+    }
   }
   /** POST /agent/v1/messages — send text inside the feed's link chat; to must be user:<digits>. */
   async agentSend(body, presented) {
@@ -146856,6 +147029,13 @@ var index_default = {
     try {
       const url = new URL(req.url);
       const stub = env2.WA.get(env2.WA.idFromName(env2.DO_NAME?.trim() || "smoke"));
+      if (url.pathname.startsWith("/agent/v1/media/")) {
+        if (req.method !== "GET") {
+          return agentError(400, 131009, "Missing or malformed required fields", "GET is required for /agent/v1/media/:id");
+        }
+        const mediaId = decodeURIComponent(url.pathname.slice("/agent/v1/media/".length));
+        return stub.agentMedia(mediaId, presentedBearer(url, req));
+      }
       if (!FEED_ROUTES.has(url.pathname)) {
         if (!authorized(url, req, env2)) {
           return json({ ok: false, error: "unauthorized" }, 401);
@@ -146965,7 +147145,7 @@ var index_default = {
         case "/catchup":
           return stub.catchup();
         default:
-          return json({ ok: false, routes: ["/health", "/pair", "/link", "/paircode", "/status", "/send", "/respond", "/autoreply", "/messages", "/idle", "/reset", "/wake", "/sleep", "/catchup", "/group-create", "/group-rename", "/links/sync", "/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind"] }, 404);
+          return json({ ok: false, routes: ["/health", "/pair", "/link", "/paircode", "/status", "/send", "/respond", "/autoreply", "/messages", "/idle", "/reset", "/wake", "/sleep", "/catchup", "/group-create", "/group-rename", "/links/sync", "/agent/v1/updates", "/agent/v1/media/:id", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind"] }, 404);
       }
     } catch (e) {
       return json(

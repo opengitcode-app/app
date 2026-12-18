@@ -27,6 +27,47 @@ function parseChatCommand(text) {
   }
 }
 __name(parseChatCommand, "parseChatCommand");
+var MAX_MEDIA_BYTES = 20 * 1024 * 1024;
+function tgMedia(msg) {
+  if (!msg) return null;
+  const photos = msg.photo;
+  const voice = msg.voice;
+  const audio = msg.audio;
+  const video = msg.video;
+  const videoNote = msg.video_note;
+  const document = msg.document;
+  const pick = /* @__PURE__ */ __name((fileRef, mime, name, voiceFlag, seconds, fileLength) => fileRef ? { mime, name, voice: voiceFlag, seconds, fileLength, fileRef } : null, "pick");
+  if (photos?.length) {
+    const last = photos[photos.length - 1];
+    return pick(last.file_id, "image/jpeg", null, false, null, last.file_size ?? null);
+  }
+  if (voice) {
+    return pick(voice.file_id, voice.mime_type ?? "audio/ogg", null, true, voice.duration ?? null, voice.file_size ?? null);
+  }
+  if (audio) {
+    return pick(audio.file_id, audio.mime_type ?? "audio/mpeg", audio.file_name ?? audio.title ?? null, false, audio.duration ?? null, audio.file_size ?? null);
+  }
+  if (video) {
+    return pick(video.file_id, video.mime_type ?? "video/mp4", video.file_name ?? null, false, video.duration ?? null, video.file_size ?? null);
+  }
+  if (videoNote) {
+    return pick(videoNote.file_id, videoNote.mime_type ?? "video/mp4", null, false, videoNote.duration ?? null, videoNote.file_size ?? null);
+  }
+  if (document) {
+    return pick(document.file_id, document.mime_type ?? "application/octet-stream", document.file_name ?? null, false, null, document.file_size ?? null);
+  }
+  return null;
+}
+__name(tgMedia, "tgMedia");
+function mediaBody(media) {
+  const dur = media.seconds ? ` ${Math.floor(media.seconds / 60)}:${String(media.seconds % 60).padStart(2, "0")}` : "";
+  if (media.voice) return `[Voice note ${media.mime}${dur}]`;
+  if (media.mime.startsWith("image/")) return `[Photo ${media.mime}]`;
+  if (media.mime.startsWith("video/")) return `[Video ${media.mime}${dur}]`;
+  if (media.mime.startsWith("audio/")) return `[Audio ${media.mime}${dur}]`;
+  return media.name ? `[Document ${media.name} ${media.mime}]` : `[File ${media.mime}]`;
+}
+__name(mediaBody, "mediaBody");
 var InboundQueue = class {
   constructor(storage) {
     this.storage = storage;
@@ -41,11 +82,26 @@ var InboundQueue = class {
       notified INTEGER NOT NULL DEFAULT 0,
       link_id TEXT,
       context_id TEXT,
+      media_mime TEXT,
+      media_name TEXT,
+      media_voice INTEGER DEFAULT 0,
+      media_meta TEXT,
       UNIQUE (account, wa_message_id)
     )`);
     try {
       storage.sql.exec("ALTER TABLE inbound_message ADD COLUMN context_id TEXT");
     } catch {
+    }
+    for (const ddl of [
+      "ALTER TABLE inbound_message ADD COLUMN media_mime TEXT",
+      "ALTER TABLE inbound_message ADD COLUMN media_name TEXT",
+      "ALTER TABLE inbound_message ADD COLUMN media_voice INTEGER DEFAULT 0",
+      "ALTER TABLE inbound_message ADD COLUMN media_meta TEXT"
+    ]) {
+      try {
+        storage.sql.exec(ddl);
+      } catch {
+      }
     }
     storage.sql.exec("CREATE INDEX IF NOT EXISTS inbound_link_seq ON inbound_message (link_id, seq)");
     storage.sql.exec("CREATE INDEX IF NOT EXISTS inbound_unnotified ON inbound_message (seq) WHERE notified = 0");
@@ -67,17 +123,23 @@ var InboundQueue = class {
   record(account, rows) {
     let inserted = 0;
     for (const row of rows) {
+      const media = row.media && (row.media.fileLength ?? 0) <= MAX_MEDIA_BYTES ? row.media : null;
+      const body = row.text || (media ? mediaBody(media) : row.media ? "[attachment too large]" : "");
       const result = this.storage.sql.exec(
-        `INSERT INTO inbound_message (account, wa_message_id, chat_jid, text, message_ts, event_type, link_id, context_id)
-         VALUES (?, ?, ?, ?, ?, 'notify', ?, ?)
+        `INSERT INTO inbound_message (account, wa_message_id, chat_jid, text, message_ts, event_type, link_id, context_id, media_mime, media_name, media_voice, media_meta)
+         VALUES (?, ?, ?, ?, ?, 'notify', ?, ?, ?, ?, ?, ?)
          ON CONFLICT (account, wa_message_id) DO NOTHING RETURNING seq`,
         account,
         row.id,
         row.chat,
-        row.text,
+        body,
         row.ts,
         row.linkId,
-        row.contextId ?? null
+        row.contextId ?? null,
+        media?.mime ?? null,
+        media?.name ?? null,
+        media?.voice ? 1 : 0,
+        media ? JSON.stringify({ file_id: media.fileRef }) : null
       );
       inserted += result.toArray().length;
     }
@@ -85,7 +147,7 @@ var InboundQueue = class {
   }
   after(seq, limit, linkId) {
     return this.storage.sql.exec(
-      "SELECT seq, account, wa_message_id, chat_jid, text, message_ts, context_id FROM inbound_message WHERE seq > ? AND link_id = ? ORDER BY seq LIMIT ?",
+      "SELECT seq, account, wa_message_id, chat_jid, text, message_ts, context_id, media_mime, media_name, media_voice FROM inbound_message WHERE seq > ? AND link_id = ? ORDER BY seq LIMIT ?",
       seq,
       linkId,
       limit
@@ -98,6 +160,13 @@ var InboundQueue = class {
   byMessageId(id, linkId) {
     return this.storage.sql.exec(
       "SELECT chat_jid, seq FROM inbound_message WHERE wa_message_id = ? AND link_id = ? ORDER BY seq DESC LIMIT 1",
+      id,
+      linkId
+    ).toArray()[0];
+  }
+  mediaById(id, linkId) {
+    return this.storage.sql.exec(
+      "SELECT media_mime, media_meta FROM inbound_message WHERE wa_message_id = ? AND link_id = ? AND media_meta IS NOT NULL ORDER BY seq DESC LIMIT 1",
       id,
       linkId
     ).toArray()[0];
@@ -404,7 +473,6 @@ var TgSession = class extends DurableObject {
     this.queue = new InboundQueue(state.storage);
     this.storage = state.storage;
   }
-  /** Fixed-window per-chat counter persisted in DO storage. */
   async rateLimited(chat) {
     const cap = Number(this.env.RATE_LIMIT_PER_MIN) || RATE_LIMIT_PER_MIN;
     const windowStart = Math.floor(Date.now() / 6e4) * 6e4;
@@ -494,8 +562,9 @@ var TgSession = class extends DurableObject {
     if (callback) return this.handlePermissionCallback(update.update_id, callback);
     const msg = update.message;
     const chatId = msg?.chat?.id;
-    const text = typeof msg?.text === "string" ? msg.text : "";
-    if (!chatId || !text) {
+    const media = tgMedia(msg);
+    const text = typeof msg?.text === "string" ? msg.text : typeof msg?.caption === "string" ? msg.caption : "";
+    if (!chatId || !text && !media) {
       this.queue.markSeen(update.update_id);
       return json({ ok: true });
     }
@@ -536,7 +605,8 @@ var TgSession = class extends DurableObject {
     const inserted = await this.queueAndWake(link, chat, {
       id: String(msg?.message_id ?? update.update_id),
       text,
-      ts: msg?.date ?? Math.floor(Date.now() / 1e3)
+      ts: msg?.date ?? Math.floor(Date.now() / 1e3),
+      media
     });
     return json({ ok: true, queued: inserted });
   }
@@ -777,7 +847,14 @@ var TgSession = class extends DurableObject {
                   timestamp: String(row.message_ts),
                   type: "text",
                   text: { body: row.text },
-                  ...row.context_id ? { context: { id: row.context_id } } : {}
+                  ...row.context_id ? { context: { id: row.context_id } } : {},
+                  ...row.media_mime ? {
+                    media: {
+                      mime: row.media_mime,
+                      name: row.media_name,
+                      voice: row.media_voice === 1
+                    }
+                  } : {}
                 })),
                 statuses: []
               }
@@ -786,6 +863,46 @@ var TgSession = class extends DurableObject {
         }
       ],
       next_offset: rows[rows.length - 1].seq
+    });
+  }
+  async agentMedia(id, presented) {
+    const linkId = await this.feedLink(presented ?? null);
+    if (!linkId) return json({ ok: false, error: "unauthorized" }, 401);
+    const row = id ? this.queue.mediaById(id, linkId) : void 0;
+    if (!row?.media_meta || !row.media_mime) {
+      return agentError(404, 131026, "Media not found", "No attachment is queued for this message id");
+    }
+    let fileRef;
+    try {
+      fileRef = JSON.parse(row.media_meta).file_id;
+    } catch {
+    }
+    if (!fileRef) {
+      return agentError(404, 131026, "Media not found", "Attachment handle is unreadable");
+    }
+    const file = await callBot(this.env.BOT_TOKEN, "getFile", { file_id: fileRef });
+    const filePath = file.result?.file_path;
+    if (!file.ok || !filePath) {
+      console.log(JSON.stringify({ event: "media.get_file_failed", id, status: file.status, description: file.description }));
+      return agentError(
+        410,
+        131026,
+        "Media expired",
+        "The attachment is no longer retrievable from Telegram; ask the sender to re-send"
+      );
+    }
+    const res = await fetch(`https://api.telegram.org/file/bot${this.env.BOT_TOKEN}/${filePath}`);
+    if (!res.ok || !res.body) {
+      console.log(JSON.stringify({ event: "media.download_failed", id, status: res.status }));
+      return agentError(
+        410,
+        131026,
+        "Media expired",
+        "The attachment is no longer retrievable from Telegram; ask the sender to re-send"
+      );
+    }
+    return new Response(res.body, {
+      headers: { "Content-Type": row.media_mime, "Cache-Control": "private, no-store" }
     });
   }
   async agentSend(body, presented) {
@@ -1147,6 +1264,13 @@ var index_default = {
         }
         return stub.ingest(await req.json().catch(() => null));
       }
+      if (url.pathname.startsWith("/agent/v1/media/")) {
+        if (req.method !== "GET") {
+          return agentError(400, 131009, "Missing or malformed required fields", "GET is required for /agent/v1/media/:id");
+        }
+        const mediaId = decodeURIComponent(url.pathname.slice("/agent/v1/media/".length));
+        return stub.agentMedia(mediaId, presentedBearer(url, req));
+      }
       if (!FEED_ROUTES.has(url.pathname) && !authorized(url, req, env)) {
         return json({ ok: false, error: "unauthorized" }, 401);
       }
@@ -1225,7 +1349,7 @@ var index_default = {
         case "/paircode":
           return json({ ok: false, error: "Telegram bots pair via @BotFather; paste the token in the dashboard" }, 400);
         default:
-          return json({ ok: false, routes: ["/health", "/status", "/send", "/respond", "/messages", "/reset", "/wake", "/sleep", "/catchup", "/webhook", "/links/sync", "/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind", "/group-create", "/group-rename"] }, 404);
+          return json({ ok: false, routes: ["/health", "/status", "/send", "/respond", "/messages", "/reset", "/wake", "/sleep", "/catchup", "/webhook", "/links/sync", "/agent/v1/updates", "/agent/v1/media/:id", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind", "/group-create", "/group-rename"] }, 404);
       }
     } catch (e) {
       return json(
