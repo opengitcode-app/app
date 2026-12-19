@@ -243,7 +243,9 @@ var EMPTY_METRICS = {
   signatureFailures: 0,
   urlVerifications: 0,
   lastEventAt: null,
-  lastVerificationAt: null
+  lastVerificationAt: null,
+  lastInteractionAt: null,
+  lastSignatureFailureAt: null
 };
 var BIND_CURSOR_GRACE_MS = 5 * 6e4;
 var BIND_WINDOW_MS = 10 * 6e4;
@@ -494,6 +496,7 @@ var SlackSession = class extends DurableObject {
   async recordSignatureFailure(route) {
     const m = await this.metrics();
     m.signatureFailures++;
+    m.lastSignatureFailureAt = (/* @__PURE__ */ new Date()).toISOString();
     await this.writeMetrics(m);
     console.log(JSON.stringify({ event: "signature.failed", route }));
   }
@@ -503,6 +506,12 @@ var SlackSession = class extends DurableObject {
     m.lastVerificationAt = (/* @__PURE__ */ new Date()).toISOString();
     await this.writeMetrics(m);
     console.log(JSON.stringify({ event: "url_verification", route }));
+  }
+  async recordInteraction() {
+    const m = await this.metrics();
+    m.lastInteractionAt = (/* @__PURE__ */ new Date()).toISOString();
+    await this.writeMetrics(m);
+    console.log(JSON.stringify({ event: "interactivity.handled" }));
   }
   async touchEvent() {
     const m = await this.metrics();
@@ -879,12 +888,14 @@ var SlackSession = class extends DurableObject {
       link_id: link.linkId,
       request_id: requestId
     }));
+    await this.recordInteraction();
     return json({ ok: true, handled: "permission_callback", choice });
   }
   async handleControlAction(link, ctx) {
     const action = ctx.value.trim().toLowerCase();
     if (action === "wake" || action === "sleep") {
       await this.handleChatCommand(link, { action }, ctx.channel, ctx.threadTs);
+      await this.recordInteraction();
       return json({ ok: true, handled: "control", action });
     }
     const mapped = {
@@ -905,6 +916,7 @@ var SlackSession = class extends DurableObject {
       contextId: null
     });
     console.log(JSON.stringify({ event: "chat.command", action, link_id: link.linkId, via: "button" }));
+    await this.recordInteraction();
     return json({ ok: true, handled: "control_action", action, queued: inserted });
   }
   permTtlMs() {
@@ -1362,6 +1374,8 @@ var SlackSession = class extends DurableObject {
       url_verifications: m.urlVerifications,
       last_event_at: m.lastEventAt,
       last_verification_at: m.lastVerificationAt,
+      last_interaction_at: m.lastInteractionAt,
+      last_signature_failure_at: m.lastSignatureFailureAt,
       queue_depth: queueDepth,
       placeholder_count: placeholders.size,
       last_poll_at: lastPoll || null,
