@@ -633,7 +633,7 @@ var SlackSession = class extends DurableObject {
     }
     text = text.trim();
     if (!text) return json({ ok: true, ignored: "empty_text" });
-    await this.loadLinks();
+    await this.loadBinds();
     const threadTs = eventThreadKey(channel, ev.thread_ts, ts);
     let link = Object.values(this.links).find((l) => l.chatJid === channel);
     if (!link) {
@@ -643,7 +643,12 @@ var SlackSession = class extends DurableObject {
       if (pending) {
         pending.chatJid = channel;
         pending.ownerUserId = userId;
-        await this.storage.put("links", this.links);
+        this.binds[pending.linkId] = {
+          ...this.bindFor(pending.linkId),
+          boundAt: Date.now(),
+          bindCursor: this.queue.maxSeq(pending.linkId)
+        };
+        await this.storage.put({ links: this.links, binds: this.binds });
         console.log(JSON.stringify({
           event: "bind.chat_captured",
           chat: channel,
@@ -658,9 +663,10 @@ var SlackSession = class extends DurableObject {
         link = pending;
       } else {
         console.log(JSON.stringify({ event: "ingest.dropped", chat: channel, event_id: eventId }));
+        const hasBoundChat = Object.values(this.links).some((entry) => entry.chatJid);
         await this.sendText(
           channel,
-          "This OpenCode app is linked to another chat. Disconnect it in the dashboard to re-link.",
+          hasBoundChat ? "This OpenCode app is linked to another chat. Unlink its workspace in the dashboard to re-link." : "No workspace is linked to this Slack app. Link a workspace in the dashboard, then send a message here.",
           threadTs,
           false
         );
