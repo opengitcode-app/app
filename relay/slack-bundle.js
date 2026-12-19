@@ -323,6 +323,8 @@ function powerFailureText(result) {
       return "This Codespace was deleted. Recreate it from the dashboard.";
     case "github_start_conflict":
       return "The Codespace is already starting \u2014 give it a moment.";
+    case "link_not_active":
+      return "The Slack link is still being confirmed. Try again in a moment.";
     case "power_not_configured":
       return "Power commands aren't configured for this relay.";
     default:
@@ -636,11 +638,10 @@ var SlackSession = class extends DurableObject {
     let link = Object.values(this.links).find((l) => l.chatJid === channel);
     if (!link) {
       const pending = Object.values(this.links).find(
-        (l) => l.bindPending && (l.bindExpiresAt ?? 0) > Date.now()
+        (l) => l.bindPending && !l.chatJid && (l.bindExpiresAt ?? 0) > Date.now()
       );
       if (pending) {
         pending.chatJid = channel;
-        pending.bindPending = false;
         pending.ownerUserId = userId;
         await this.storage.put("links", this.links);
         console.log(JSON.stringify({
@@ -726,14 +727,18 @@ var SlackSession = class extends DurableObject {
       linkId: link.linkId
     }]);
     if (inserted > 0) {
-      if (link.autoWake) {
-        void this.autoWake(link, chat, row.threadTs ?? null);
-      } else {
-        const alarm = await this.storage.getAlarm();
-        if (alarm === null) await this.storage.setAlarm(Date.now() + 12e4);
-      }
+      const current = this.links[link.linkId];
+      if (current?.chatJid === chat) await this.wakeOrSchedule(current, row.threadTs ?? null);
     }
     return inserted;
+  }
+  async wakeOrSchedule(link, threadTs) {
+    if (!link.chatJid || link.bindPending) return;
+    if (link.autoWake) {
+      this.ctx.waitUntil(this.autoWake(link, link.chatJid, threadTs));
+    } else if (await this.storage.getAlarm() === null) {
+      await this.storage.setAlarm(Date.now() + 12e4);
+    }
   }
   async autoWake(link, chat, threadTs) {
     const key = `lastWake:${link.linkId}`;
@@ -970,7 +975,7 @@ var SlackSession = class extends DurableObject {
   async alarm() {
     await this.loadLinks();
     for (const link of Object.values(this.links)) {
-      if (!link.chatJid) continue;
+      if (!link.chatJid || link.bindPending) continue;
       const pending = this.queue.unnotified(50, link.linkId);
       const stale = pending.find((row) => Date.now() / 1e3 - row.message_ts > 120);
       if (!stale) continue;
@@ -1314,7 +1319,7 @@ var SlackSession = class extends DurableObject {
     const now = Date.now();
     let bindsExpired = 0;
     for (const link of Object.values(this.links)) {
-      if (link.bindPending && (link.bindExpiresAt ?? 0) <= now) {
+      if (link.bindPending && !link.chatJid && (link.bindExpiresAt ?? 0) <= now) {
         link.bindPending = false;
         bindsExpired++;
       }
@@ -1383,7 +1388,8 @@ var SlackSession = class extends DurableObject {
         link_id: link.linkId,
         chat_jid: link.chatJid,
         auto_wake: link.autoWake,
-        bind_pending: link.bindPending === true && (link.bindExpiresAt ?? 0) > now,
+        bind_pending: link.bindPending === true && !link.chatJid && (link.bindExpiresAt ?? 0) > now,
+        bind_unconfirmed: link.bindPending === true && Boolean(link.chatJid),
         bind_expires_at: link.bindExpiresAt ?? null,
         workspace_id: link.workspaceId ?? null
       }))
@@ -1434,6 +1440,7 @@ var SlackSession = class extends DurableObject {
     if (version < this.linksVersion) {
       return json({ ok: true, applied: false, stale: true, version: this.linksVersion });
     }
+    const previous = this.links;
     const next = {};
     for (const raw of list) {
       const row = raw;
@@ -1443,11 +1450,14 @@ var SlackSession = class extends DurableObject {
         return json({ ok: false, error: "each link needs link_id and a sha-256 bearer_hash" }, 400);
       }
       const bindPending = row?.bind_pending === true;
+      const prior = previous[id];
+      const chatJid = typeof row?.chat_jid === "string" && row.chat_jid ? row.chat_jid : bindPending && prior?.bindPending ? prior.chatJid : null;
       next[id] = {
         linkId: id,
         feedId: typeof row?.feed_id === "string" ? row.feed_id : "",
         bearerHash: hash,
-        chatJid: typeof row?.chat_jid === "string" && row.chat_jid ? row.chat_jid : null,
+        chatJid,
+        ownerUserId: chatJid === prior?.chatJid ? prior?.ownerUserId : void 0,
         autoWake: row?.auto_wake !== false,
         workspaceId: typeof row?.workspace_id === "string" && row.workspace_id ? row.workspace_id : void 0,
         bindPending,
@@ -1458,6 +1468,12 @@ var SlackSession = class extends DurableObject {
     this.linksVersion = version;
     await this.storage.put({ links: this.links, linksVersion: version });
     this.bindsLoaded = false;
+    for (const link of Object.values(next)) {
+      const prior = previous[link.linkId];
+      if (!prior?.bindPending || link.bindPending || !link.chatJid || link.chatJid !== prior.chatJid) continue;
+      const queued = this.queue.unnotified(1, link.linkId)[0];
+      if (queued) await this.wakeOrSchedule(link, queued.thread_ts);
+    }
     return json({ ok: true, applied: true, version, links: Object.keys(this.links).length });
   }
   async bind(operationId, workspaceName, _repoName, linkId, _connectionId) {
