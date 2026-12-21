@@ -1829,19 +1829,40 @@ function randomHex(bytes) {
 // src/inbound-queue.ts
 function parseSlackCommand(text) {
   const trimmed = text.trim();
-  if (!trimmed.startsWith("!") || trimmed.startsWith("! ")) return null;
-  const lower = trimmed.toLowerCase();
+  const firstLine = trimmed.split("\n", 1)[0] ?? "";
+  if (!firstLine.startsWith("!") || firstLine.startsWith("! ")) return null;
+  const lower = firstLine.toLowerCase();
   if (lower === "!wake") return { action: "wake" };
   if (lower === "!sleep") return { action: "sleep" };
   if (lower === "!link") return { action: "link" };
   if (lower === "!autowake" || lower === "!auto-wake") return { action: "auto_wake" };
   if (lower === "!autowake on" || lower === "!auto-wake on") return { action: "auto_wake", enabled: true };
   if (lower === "!autowake off" || lower === "!auto-wake off") return { action: "auto_wake", enabled: false };
-  if (lower === "!stop") return { action: "passthrough", text: "/stop" };
   if (lower === "!status") return { action: "passthrough", text: "/status" };
-  if (lower === "!new") return { action: "passthrough", text: "/new" };
-  if (lower === "!workspaces") return { action: "passthrough", text: "/workspaces" };
-  return { action: "unknown", text: trimmed };
+  const body = firstLine.slice(1).trim();
+  if (!body) return { action: "unknown", text: trimmed };
+  const [rawCmd, ...rest] = body.split(/\s+/);
+  const cmd = rawCmd.toLowerCase();
+  const arg = rest.join(" ");
+  const alias = {
+    resume: "open",
+    continue: "open",
+    project: "cd",
+    projects: "cd",
+    effort: "variants",
+    thinking: "variants",
+    auth: "connect",
+    login: "connect",
+    q: "exit",
+    quit: "exit",
+    web: "pair",
+    fast: "speed"
+  };
+  const target = alias[cmd] ?? cmd;
+  if (target === "open") {
+    return { action: "passthrough", text: arg ? `/use ${arg}` : "/sessions" };
+  }
+  return { action: "passthrough", text: `/${target}${arg ? ` ${arg}` : ""}` };
 }
 
 // src/slack.ts
@@ -1990,7 +2011,7 @@ function withAgentMark(text) {
 var PROGRESS_LEASE_MS = 45e3;
 var SWEEP_BUDGET_MS = 16e3;
 var SECTION_LIMIT = 3e3;
-var HELP_LINE = "Commands: !stop, !status, !new, !workspaces, !wake, !sleep, !autowake on|off, !link.";
+var HELP_LINE = "Commands: !wake, !sleep, !autowake on|off, !link, plus any OpenCode command with ! (e.g. !new, !sessions, !use <id>, !models, !model <args>, !stop, !status); other !cmd queues as /cmd.";
 var PERM_EMOJI = { allow: "\u{1F44D}", deny: "\u{1F44E}" };
 var EMPTY_METRICS = {
   signature_failures: 0,
@@ -2376,7 +2397,7 @@ var SlackRelay = class {
     }
     const account = bot.botId;
     const command = parseSlackCommand(prompt);
-    const nonQueueable = Boolean(command && (command.action !== "passthrough" || command.text === "/status"));
+    const nonQueueable = Boolean(command && command.action !== "passthrough");
     const cap = Number(this.env.RATE_LIMIT_PER_MIN) || RATE_LIMIT_PER_MIN;
     const team = teamId ? { key: `team:${teamId}`, cap: Number(this.env.TEAM_RATE_LIMIT_PER_MIN) || TEAM_RATE_LIMIT_PER_MIN } : void 0;
     const row = nonQueueable ? void 0 : slackQueueRow(account, channel, {
@@ -2409,10 +2430,6 @@ var SlackRelay = class {
       if (command.action !== "passthrough") {
         await this.handleChatCommand(link, command, channel, threadTs);
         return json({ ok: true, handled: "chat_command" });
-      }
-      if (command.text === "/status") {
-        await this.sendControlCard(channel, "Workspace controls \u2014 pick an action, or send a prompt:", threadTs);
-        return json({ ok: true, handled: "chat_command", card: "controls" });
       }
       if (accepted.queued) this.wakeOnInbound(link);
       return json({ ok: true, queued: accepted.queued, handled: "chat_command" });
