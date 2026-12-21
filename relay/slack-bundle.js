@@ -2598,10 +2598,9 @@ var SlackRelay = class {
     });
   }
   async agentMedia(mediaId, presented) {
-    if (!presented || !secretEquals(presented, this.env.BEARER_TOKEN)) {
-      return json({ ok: false, error: "unauthorized" }, 401);
-    }
-    const row = await this.store.queueMedia(this.env.LINK_ID ?? "", mediaId);
+    const link = await this.feedLink(presented);
+    if (!link) return json({ ok: false, error: "unauthorized" }, 401);
+    const row = await this.store.queueMedia(link.link_id, mediaId);
     if (!row) return agentError(404, 131009, "Not found", "No media for that message");
     let meta;
     try {
