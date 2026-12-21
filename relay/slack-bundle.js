@@ -1829,40 +1829,16 @@ function randomHex(bytes) {
 // src/inbound-queue.ts
 function parseSlackCommand(text) {
   const trimmed = text.trim();
-  const firstLine = trimmed.split("\n", 1)[0] ?? "";
-  if (!firstLine.startsWith("!") || firstLine.startsWith("! ")) return null;
-  const lower = firstLine.toLowerCase();
+  if (!trimmed.startsWith("!") || /^!\s/.test(trimmed)) return null;
+  const lower = trimmed.toLowerCase();
   if (lower === "!wake") return { action: "wake" };
   if (lower === "!sleep") return { action: "sleep" };
   if (lower === "!link") return { action: "link" };
   if (lower === "!autowake" || lower === "!auto-wake") return { action: "auto_wake" };
   if (lower === "!autowake on" || lower === "!auto-wake on") return { action: "auto_wake", enabled: true };
   if (lower === "!autowake off" || lower === "!auto-wake off") return { action: "auto_wake", enabled: false };
-  if (lower === "!status") return { action: "passthrough", text: "/status" };
-  const body = firstLine.slice(1).trim();
-  if (!body) return { action: "unknown", text: trimmed };
-  const [rawCmd, ...rest] = body.split(/\s+/);
-  const cmd = rawCmd.toLowerCase();
-  const arg = rest.join(" ");
-  const alias = {
-    resume: "open",
-    continue: "open",
-    project: "cd",
-    projects: "cd",
-    effort: "variants",
-    thinking: "variants",
-    auth: "connect",
-    login: "connect",
-    q: "exit",
-    quit: "exit",
-    web: "pair",
-    fast: "speed"
-  };
-  const target = alias[cmd] ?? cmd;
-  if (target === "open") {
-    return { action: "passthrough", text: arg ? `/use ${arg}` : "/sessions" };
-  }
-  return { action: "passthrough", text: `/${target}${arg ? ` ${arg}` : ""}` };
+  if (trimmed === "!") return { action: "unknown", text: trimmed };
+  return { action: "passthrough", text: `/${trimmed.slice(1)}` };
 }
 
 // src/slack.ts
@@ -1971,28 +1947,39 @@ function asFiles(value) {
 }
 function slackMedia(files, maxBytes = MAX_BYTES) {
   const list = asFiles(files);
-  if (!list.length) return { mediaMime: null, mediaName: null, mediaMeta: null, mediaVoice: false, lines: [] };
-  const first = list[0];
   const lines = [];
-  const name = first.name ?? first.title ?? null;
-  const mime = first.mimetype ?? "application/octet-stream";
-  const size = typeof first.size === "number" ? first.size : null;
-  if (first.mode === "external") lines.push("attachment unavailable: external file");
-  else if (size !== null && size > maxBytes) lines.push("attachment too large");
-  else if (!first.id) lines.push("attachment unavailable: missing file id");
-  const degraded = lines.length > 0;
-  for (const extra of list.slice(1)) {
-    const extraName = extra.name ?? extra.title ?? "file";
-    const extraMime = extra.mimetype ?? "application/octet-stream";
-    lines.push(`[${extraName} ${extraMime}]`);
+  let primary;
+  const attachments = [];
+  for (const file of list) {
+    const name = file.name ?? file.title ?? null;
+    const mime = file.mimetype ?? "application/octet-stream";
+    const label = list.length > 1 && name ? `${name}: ` : "";
+    if (file.mode === "external") lines.push(`${label}attachment unavailable: external file`);
+    else if (typeof file.size === "number" && file.size > maxBytes) lines.push(`${label}attachment too large`);
+    else if (!file.id) lines.push(`${label}attachment unavailable: missing file id`);
+    else if (!primary) {
+      primary = { name, mime, meta: { file_id: file.id, mode: file.mode ?? null, file_access: file.file_access ?? null } };
+    } else {
+      attachments.push({ file_id: file.id, mime, name });
+      lines.push(`[${name ?? "file"} ${mime}]`);
+    }
   }
+  if (primary && attachments.length) primary.meta.attachments = attachments;
   return {
-    mediaMime: degraded ? null : mime,
-    mediaName: degraded ? null : name,
-    mediaMeta: degraded ? null : JSON.stringify({ file_id: first.id, mode: first.mode ?? null, file_access: first.file_access ?? null }),
+    mediaMime: primary?.mime ?? null,
+    mediaName: primary?.name ?? null,
+    mediaMeta: primary ? JSON.stringify(primary.meta) : null,
     mediaVoice: false,
     lines
   };
+}
+function readSlackMediaMeta(raw) {
+  try {
+    const meta = JSON.parse(raw ?? "null");
+    return typeof meta?.file_id === "string" ? meta : null;
+  } catch {
+    return null;
+  }
 }
 
 // src/render.ts
@@ -2381,22 +2368,17 @@ var SlackRelay = class {
       }
     }
     const media = slackMedia(files);
-    let prompt = text;
+    const caption = text || (media.mediaMime ? `[${media.mediaName ?? "file"} ${media.mediaMime}]` : "");
+    const prompt = [caption, ...media.lines].filter(Boolean).join("\n");
     if (!prompt) {
-      if (media.mediaMime) prompt = `[${media.mediaName ?? "file"} ${media.mediaMime}]`;
-      else if (media.lines.length) prompt = media.lines.join("\n");
-      else {
-        if (!await this.store.claimSeen(eventId)) return duplicate();
-        return json({ ok: true, ignored: "empty_text" });
-      }
-    } else if (media.lines.length) {
-      prompt = [prompt, ...media.lines].join("\n");
+      if (!await this.store.claimSeen(eventId)) return duplicate();
+      return json({ ok: true, ignored: "empty_text" });
     }
     if (media.mediaMime === null && files.length) {
       await this.sendText(channel, "Couldn't attach that file \u2014 please re-upload it.", threadTs);
     }
     const account = bot.botId;
-    const command = parseSlackCommand(prompt);
+    const command = parseSlackCommand(text);
     const nonQueueable = Boolean(command && command.action !== "passthrough");
     const cap = Number(this.env.RATE_LIMIT_PER_MIN) || RATE_LIMIT_PER_MIN;
     const team = teamId ? { key: `team:${teamId}`, cap: Number(this.env.TEAM_RATE_LIMIT_PER_MIN) || TEAM_RATE_LIMIT_PER_MIN } : void 0;
@@ -2615,15 +2597,19 @@ var SlackRelay = class {
               value: {
                 messaging_product: "whatsapp",
                 contacts: [{ wa_id: `user:${from}` }],
-                messages: rows.map((row) => ({
-                  from: `user:${row.sender_id ?? row.chat_jid}`,
-                  id: row.wa_message_id,
-                  timestamp: String(row.message_ts),
-                  type: "text",
-                  text: { body: row.text },
-                  ...row.media_mime ? { media: { mime: row.media_mime, name: row.media_name, voice: row.media_voice === 1 } } : {},
-                  ...row.context_id ? { context: { id: row.context_id } } : {}
-                })),
+                messages: rows.map((row) => {
+                  const attachments = readSlackMediaMeta(row.media_meta)?.attachments;
+                  return {
+                    from: `user:${row.sender_id ?? row.chat_jid}`,
+                    id: row.wa_message_id,
+                    timestamp: String(row.message_ts),
+                    type: "text",
+                    text: { body: row.text },
+                    ...row.media_mime ? { media: { mime: row.media_mime, name: row.media_name, voice: row.media_voice === 1 } } : {},
+                    ...attachments?.length ? { attachments: attachments.map(({ file_id, mime, name }) => ({ id: file_id, mime, name })) } : {},
+                    ...row.context_id ? { context: { id: row.context_id } } : {}
+                  };
+                }),
                 statuses: []
               }
             }
@@ -2633,20 +2619,17 @@ var SlackRelay = class {
       next_offset: rows[rows.length - 1].seq
     });
   }
-  async agentMedia(mediaId, presented) {
+  async agentMedia(mediaId, presented, attachmentId = null) {
     const link = await this.feedLink(presented);
     if (!link) return json({ ok: false, error: "unauthorized" }, 401);
     const row = await this.store.queueMedia(link.link_id, mediaId);
     if (!row) return agentError(404, 131009, "Not found", "No media for that message");
-    let meta;
-    try {
-      meta = JSON.parse(row.media_meta ?? "{}");
-    } catch {
-      return agentError(503, 131009, "attachment unavailable", "corrupt media metadata");
-    }
-    if (!meta.file_id) return agentError(404, 131009, "Not found", "No media id for that message");
-    if (meta.mode === "external") return agentError(503, 131009, "attachment unavailable", "external file");
-    const info = await callSlackForm(this.env.SLACK_BOT_TOKEN, "files.info", { file: meta.file_id });
+    const meta = readSlackMediaMeta(row.media_meta);
+    if (!meta) return agentError(503, 131009, "attachment unavailable", "corrupt media metadata");
+    const attachment = attachmentId === null ? null : meta.attachments?.find(({ file_id }) => file_id === attachmentId);
+    if (attachmentId !== null && !attachment) return agentError(404, 131009, "Not found", "No attachment for that message");
+    if (!attachment && meta.mode === "external") return agentError(503, 131009, "attachment unavailable", "external file");
+    const info = await callSlackForm(this.env.SLACK_BOT_TOKEN, "files.info", { file: attachment?.file_id ?? meta.file_id });
     if (!info.ok) return agentError(503, 131009, "attachment unavailable", info.error ?? "files.info failed");
     const files = info.data?.files;
     const file = Array.isArray(files) ? files[0] : info.data?.file;
@@ -2659,7 +2642,7 @@ var SlackRelay = class {
       return agentError(503, 131009, "attachment unavailable", "bad download url");
     }
     if (parsed.hostname !== "files.slack.com") return agentError(503, 131009, "attachment unavailable", "unexpected download host");
-    const mime = typeof file?.mimetype === "string" ? file.mimetype : row.media_mime ?? "application/octet-stream";
+    const mime = typeof file?.mimetype === "string" ? file.mimetype : attachment?.mime ?? row.media_mime ?? "application/octet-stream";
     let current = url;
     const headers = { authorization: `Bearer ${this.env.SLACK_BOT_TOKEN}` };
     for (let hop = 0; hop < 3; hop++) {
@@ -3184,7 +3167,11 @@ var index_default = {
         if (req.method !== "GET") {
           return agentError2(400, 131009, "Missing or malformed required fields", "GET is required for /agent/v1/media/:id");
         }
-        return await relay.agentMedia(decodeURIComponent(url.pathname.slice("/agent/v1/media/".length)), presentedBearer(url, req));
+        return await relay.agentMedia(
+          decodeURIComponent(url.pathname.slice("/agent/v1/media/".length)),
+          presentedBearer(url, req),
+          url.searchParams.get("file")
+        );
       }
       if (!FEED_ROUTES.has(url.pathname) && !authorized(url, req, env)) {
         return json2({ ok: false, error: "unauthorized" }, 401);

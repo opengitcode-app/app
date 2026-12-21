@@ -1,5 +1,5 @@
 diff --git a/src/index.ts b/src/index.ts
-index faac4a7..4282b75 100644
+index faac4a7..e91ca19 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -56,6 +56,8 @@ type Level = "debug" | "info" | "warn" | "error"
@@ -59,7 +59,7 @@ index faac4a7..4282b75 100644
     * V2 ignores it because /model already switched the session). Resolves to an error description, or undefined.
     */
 -  prompt(sessionID: string, text: string, model?: ModelRef): Promise<string | undefined>
-+  prompt(sessionID: string, text: string, model?: ModelRef, inputID?: string, file?: PromptFile): Promise<string | undefined>
++  prompt(sessionID: string, text: string, model?: ModelRef, inputID?: string, files?: PromptFile[]): Promise<string | undefined>
 +  /** Run a registered OpenCode command in the current session. */
 +  command(sessionID: string, name: string, text: string): Promise<void>
 +  listCommands(directory?: string): Promise<readonly { name: string; description?: string }[]>
@@ -81,7 +81,7 @@ index faac4a7..4282b75 100644
    /** Resolves to false when the request no longer exists. */
    reply(req: PermissionRequest, reply: Reply): Promise<boolean>
    /** V2: adds a session rule denying the question tool. Resolves to an error description, or undefined. */
-@@ -138,14 +183,22 @@ interface Host {
+@@ -138,14 +183,23 @@ interface Host {
  const DENY_QUESTION = { action: "question", resource: "*", effect: "deny" } as const
  const isDenyQuestion = (r: any) => r?.action === "question" && r.resource === "*" && r.effect === "deny"
  
@@ -101,19 +101,21 @@ index faac4a7..4282b75 100644
  }
 
 +type PromptFile = { uri: string; name: string }
++type WaMedia = { id?: string; mime?: string; name?: string | null; voice?: boolean }
 +
  type WaMessage = {
    from: string
    id: string
-@@ -154,6 +207,7 @@ type WaMessage = {
+@@ -154,6 +208,8 @@ type WaMessage = {
    text?: { body?: string }
    reaction?: { message_id?: string; emoji?: string }
    context?: { id?: string; from?: string }
-+  media?: { mime?: string; name?: string | null; voice?: boolean }
++  media?: WaMedia
++  attachments?: WaMedia[]
  }
 
  // ---------------------------------------------------------------- helpers
-@@ -169,6 +223,12 @@ function clip(text: string, max: number) {
+@@ -169,6 +225,12 @@ function clip(text: string, max: number) {
    return text.length <= max ? text : text.slice(0, max - 1) + "…"
  }
  
@@ -126,7 +128,7 @@ index faac4a7..4282b75 100644
  // Text inside ``` blocks can't contain ``` or the block breaks.
  const fence = (text: string, max: number) => "```" + clip(text.replaceAll("```", "'''"), max) + "```"
  
-@@ -339,18 +399,67 @@ function alive(pid: number) {
+@@ -339,18 +401,67 @@ function alive(pid: number) {
    }
  }
  
@@ -199,7 +201,7 @@ index faac4a7..4282b75 100644
      }
    }
    return false
-@@ -367,7 +476,14 @@ function hostV1(client: any): Host {
+@@ -367,7 +478,14 @@ function hostV1(client: any): Host {
    return {
      multiProject: false,
      log(level, message, extra) {
@@ -215,7 +217,7 @@ index faac4a7..4282b75 100644
        void client.app?.log?.({ body: { service: "whatsapp-agent", level, message, extra } })?.catch?.(() => {})
      },
      async getSession(id) {
-@@ -387,6 +503,31 @@ function hostV1(client: any): Host {
+@@ -387,6 +505,31 @@ function hostV1(client: any): Host {
        const res = await client.session.promptAsync({ path: { id: sessionID }, body })
        return res?.error ? clip(JSON.stringify(res.error), 300) : undefined
      },
@@ -247,7 +249,7 @@ index faac4a7..4282b75 100644
      async listModels() {
        const providers: any[] = (await client.config.providers())?.data?.providers ?? []
        return providers.flatMap((p) =>
-@@ -443,12 +584,12 @@ function hostV1(client: any): Host {
+@@ -443,12 +586,12 @@ function hostV1(client: any): Host {
   */
  class V2Registry {
    readonly contexts = new Map<string, ContextV2>()
@@ -262,7 +264,7 @@ index faac4a7..4282b75 100644
    }
  
    /** Called on dispose (also when idle projects are unloaded). The bridge stops with the last project. */
-@@ -460,9 +601,9 @@ class V2Registry {
+@@ -460,9 +603,9 @@ class V2Registry {
        this.listener = undefined
      }
      if (!this.contexts.size) {
@@ -275,7 +277,7 @@ index faac4a7..4282b75 100644
    }
  
    any(): any {
-@@ -477,7 +618,7 @@ class V2Registry {
+@@ -477,7 +620,7 @@ class V2Registry {
  
    /** One subscription is enough: the event bus is server-wide. */
    listen() {
@@ -284,7 +286,7 @@ index faac4a7..4282b75 100644
      if (!bridge || !this.contexts.size) return
      const ctx = this.any() as ContextV2
      this.listener?.controller.abort()
-@@ -485,18 +626,34 @@ class V2Registry {
+@@ -485,18 +628,34 @@ class V2Registry {
      this.listener = { directory: ctx.location.directory, controller }
      const types = bridge.opts.questionGuard ? V2_EVENTS : [...V2_EVENTS, ...V2_FORM_EVENTS]
      void (async () => {
@@ -329,7 +331,7 @@ index faac4a7..4282b75 100644
        }
      })()
    }
-@@ -517,12 +674,26 @@ class V2Registry {
+@@ -517,12 +676,26 @@ class V2Registry {
          })
        case "permission.replied":
          return bridge.onPermissionReplied(d.requestID)
@@ -359,15 +361,14 @@ index faac4a7..4282b75 100644
        case "form.created":
          return this.onForm(bridge, d.form, directory)
        case "form.replied":
-@@ -633,14 +804,119 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
+@@ -633,14 +806,118 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
        const page = await reg.any().session.list({ limit: 30 })
        return (page?.data ?? []).map(ref).filter(Boolean) as SessionRef[]
      },
 -    async prompt(sessionID, text) {
-+    async prompt(sessionID, text, _model, inputID, file) {
++    async prompt(sessionID, text, _model, inputID, files) {
        try {
 -        await reg.any().session.prompt({ sessionID, text })
-+        const files = file ? [file] : undefined
 +        await reg.any().session.prompt({ sessionID, id: inputID, text, files, delivery: "queue" })
          return undefined
        } catch (e) {
@@ -481,7 +482,7 @@ index faac4a7..4282b75 100644
      async listModels(directory) {
        const res = await reg.at(directory).model.list({ types: ["chat"] })
        return ((res?.data ?? []) as any[])
-@@ -670,12 +946,48 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
+@@ -670,12 +947,48 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
      async abort(sessionID) {
        await reg.any().session.interrupt({ sessionID })
      },
@@ -533,16 +534,29 @@ index faac4a7..4282b75 100644
        const text = (last?.content ?? [])
          .filter((p: any) => p?.type === "text" && p.text?.trim())
          .map((p: any) => p.text.trim())
-@@ -735,40 +1047,61 @@ class WhatsApp {
+@@ -735,40 +1048,74 @@ class WhatsApp {
      return this.call("GET", `/updates?${q}`, undefined, signal)
    }
  
-+  async fetchMedia(messageId: string): Promise<{ status: number; bytes?: ArrayBuffer }> {
-+    const res = await fetch(`${this.base}/media/${encodeURIComponent(messageId)}`, {
++  async fetchMedia(messageId: string, maxBytes: number, attachmentId?: string): Promise<{ status: number; bytes?: Buffer; tooLarge?: true }> {
++    const url = new URL(`${this.base}/media/${encodeURIComponent(messageId)}`)
++    if (attachmentId) url.searchParams.set("file", attachmentId)
++    const res = await fetch(url, {
 +      headers: { Authorization: `Bearer ${this.key}` },
++      signal: AbortSignal.timeout(30_000),
 +    })
-+    if (!res.ok) return { status: res.status }
-+    return { status: res.status, bytes: await res.arrayBuffer() }
++    if (!res.ok || !res.body) {
++      await res.body?.cancel()
++      return { status: res.status }
++    }
++    const chunks: Uint8Array[] = []
++    let size = 0
++    for await (const chunk of res.body) {
++      size += chunk.byteLength
++      if (size > maxBytes) return { status: res.status, tooLarge: true }
++      chunks.push(chunk)
++    }
++    return { status: res.status, bytes: Buffer.concat(chunks, size) }
 +  }
 +
    /** Mark read (optionally with typing). 403 means the sender is not the agent's creator. */
@@ -603,7 +617,7 @@ index faac4a7..4282b75 100644
        } catch (e) {
          // Connection reset / timeout: unknown whether it was sent; don't risk a duplicate.
          this.log("warn", "send failed (network); not retrying", { error: String(e) })
-@@ -793,6 +1126,82 @@ class WhatsApp {
+@@ -793,6 +1140,82 @@ class WhatsApp {
  
  // ---------------------------------------------------------------- bridge
  
@@ -686,7 +700,7 @@ index faac4a7..4282b75 100644
  class Bridge {
    private abort = new AbortController()
    private state: State
-@@ -801,64 +1210,64 @@ class Bridge {
+@@ -801,64 +1224,64 @@ class Bridge {
    private wamidByRequest = new Map<string, string>()
    private questionsById = new Map<string, QuestionState>()
    private questionsByWamid = new Map<string, QuestionState>()
@@ -777,7 +791,7 @@ index faac4a7..4282b75 100644
      } catch {}
    }
  
-@@ -869,19 +1278,23 @@ class Bridge {
+@@ -869,19 +1292,23 @@ class Bridge {
      this.questionsByWamid.clear()
      for (const t of this.typing.values()) clearInterval(t)
      this.typing.clear()
@@ -804,7 +818,7 @@ index faac4a7..4282b75 100644
        } catch (e) {
          if (this.stopped) break
          backoff = Math.min(Math.max(backoff * 2, 2000), 60000)
-@@ -895,8 +1308,14 @@ class Bridge {
+@@ -895,8 +1322,14 @@ class Bridge {
        } else if (res.status === 204) {
          backoff = 0 // nothing new; re-poll with the same offset
        } else if (res.status === 409) {
@@ -821,7 +835,7 @@ index faac4a7..4282b75 100644
        } else if (res.status === 401 || (res.status === 400 && res.json?.error?.code === 100)) {
          this.log("error", "WhatsApp API key rejected; regenerate it in Chat info > API key")
          break
-@@ -927,7 +1346,7 @@ class Bridge {
+@@ -927,7 +1360,7 @@ class Bridge {
        }
      }
      if (typeof json?.next_offset === "number") {
@@ -830,7 +844,7 @@ index faac4a7..4282b75 100644
        this.save()
      }
    }
-@@ -936,21 +1355,21 @@ class Bridge {
+@@ -936,21 +1369,21 @@ class Bridge {
    private async verifySender(m: WaMessage, typing: boolean) {
      const status = await this.wa.markRead(m.id, typing)
      if (status === 200) {
@@ -856,7 +870,7 @@ index faac4a7..4282b75 100644
        const req = this.pendingByWamid.get(m.reaction.message_id)
        const reply = reactionToReply(m.reaction.emoji)
        if (req && reply) await this.answer(req, reply)
-@@ -967,35 +1386,64 @@ class Bridge {
+@@ -967,35 +1400,74 @@ class Bridge {
      const question = text && !isCommand && !approval && !quotedPermission ? (quotedQuestion ?? this.latestQuestion()) : undefined
      const isPrompt = !!text && !approval && !question && !isCommand
  
@@ -867,41 +881,51 @@ index faac4a7..4282b75 100644
 +    if (!(await this.verifySender(m, isPrompt && !this.host.multiProject))) return
      if (m.type !== "text") return void (await this.say("Only text messages are supported for now.", m.id))
 -    if (!text) return
-+    if (!text && !m.media?.mime) return
++    if (!text && !m.media?.mime && !m.attachments?.length) return
      if (approval) return this.answer(quotedPermission ?? [...this.pendingByWamid.values()].at(-1)!, approval)
      if (question) return this.answerQuestion(question, text, m)
      if (isCommand) return this.command(text, m)
 -    await this.prompt(text, m)
 +    const attached = await this.attach(text, m)
-+    await this.prompt(attached.text, m, attached.file)
++    await this.prompt(attached.text, m, attached.files)
 +  }
 +
-+  private async attach(text: string, m: WaMessage): Promise<{ text: string; file?: PromptFile }> {
-+    const media = m.media
-+    if (!media?.mime) return { text }
-+    const maxBytes = Number(process.env.OGC_MEDIA_MAX_MB ?? "20") * 1024 * 1024
-+    let res: Awaited<ReturnType<typeof this.wa.fetchMedia>>
-+    try {
-+      res = await this.wa.fetchMedia(m.id)
-+    } catch (e) {
-+      res = { status: 0 }
-+      this.log("warn", "media fetch failed", { error: String(e) })
++  private async attach(text: string, m: WaMessage): Promise<{ text: string; files?: PromptFile[] }> {
++    const attachments = [...(m.media ? [m.media] : []), ...(m.attachments ?? [])]
++    if (!attachments.length) return { text }
++    const limit = Number(process.env.OGC_MEDIA_MAX_MB ?? "20")
++    let remaining = (Number.isFinite(limit) && limit > 0 ? limit : 20) * 1024 * 1024
++    const files: PromptFile[] = []
++    const warnings: string[] = []
++
++    for (const [index, media] of attachments.entries()) {
++      if (!media.mime) continue
++      const ext = (media.mime.split("/")[1] ?? "bin").split(";")[0].replace(/[^a-zA-Z0-9]/g, "") || "bin"
++      const name = media.name || `${media.id ?? m.id}.${ext}`
++      const label = attachments.length > 1 ? `${name}: ` : ""
++      let result: Awaited<ReturnType<typeof this.wa.fetchMedia>>
++      try {
++        result = remaining > 0 ? await this.wa.fetchMedia(m.id, remaining, media.id) : { status: 0, tooLarge: true }
++      } catch (e) {
++        result = { status: 0 }
++        this.log("warn", "media fetch failed", { error: String(e) })
++      }
++      if (result.tooLarge) {
++        warnings.push(`${label}${index === 0 ? "attachment too large" : "attachment exceeds the remaining size budget"}`)
++      } else if (!result.bytes) {
++        const reason = result.status === 410 ? "expired — ask the sender to re-send" :
++          result.status ? `HTTP ${result.status}` : "download failed"
++        warnings.push(`${label}attachment unavailable: ${reason}`)
++      } else {
++        remaining -= result.bytes.byteLength
++        files.push({ uri: `data:${media.mime};base64,${result.bytes.toString("base64")}`, name })
++      }
 +    }
-+    if (!res.bytes) {
-+      const reason = res.status === 410 ? "expired — ask the sender to re-send" : `HTTP ${res.status}`
-+      await this.say(`⚠️ attachment unavailable: ${reason}`, m.id)
-+      return { text: `${text}\n[attachment unavailable: ${reason}]`.trim() }
++    if (warnings.length) {
++      await this.say(`⚠️ ${warnings.join("\n")}`, m.id)
++      text = [text, ...warnings.map((warning) => `[${warning}]`)].filter(Boolean).join("\n")
 +    }
-+    if (res.bytes.byteLength > maxBytes) {
-+      await this.say("⚠️ attachment too large", m.id)
-+      return { text: `${text}\n[attachment too large]`.trim() }
-+    }
-+    const ext = (media.mime.split("/")[1] ?? "bin").split(";")[0].replace(/[^a-zA-Z0-9]/g, "") || "bin"
-+    const name = media.name || `${m.id}.${ext}`
-+    return {
-+      text,
-+      file: { uri: `data:${media.mime};base64,${Buffer.from(res.bytes).toString("base64")}`, name },
-+    }
++    return { text, files: files.length ? files : undefined }
    }
  
    private say(text: string, quote?: string) {
@@ -935,7 +959,7 @@ index faac4a7..4282b75 100644
      this.save()
    }
  
-@@ -1027,8 +1475,10 @@ class Bridge {
+@@ -1027,8 +1499,10 @@ class Bridge {
  
    /** Stops following a session we switched away from: no reply, no typing, its prompts stay in the TUI. */
    private async leave(sessionID: string) {
@@ -946,7 +970,7 @@ index faac4a7..4282b75 100644
      if (this.opts.forward === "all") return
      for (const [wamid, req] of [...this.pendingByWamid]) {
        if ((await this.root(req.sessionID)) !== sessionID) continue
-@@ -1049,7 +1499,11 @@ class Bridge {
+@@ -1049,7 +1523,11 @@ class Bridge {
      return created.id
    }
  
@@ -955,11 +979,11 @@ index faac4a7..4282b75 100644
 +    return (sessionID ? (await this.host.getSession(sessionID))?.directory : undefined) ?? this.cwd()
 +  }
 +
-+  private async prompt(text: string, m: WaMessage, file?: PromptFile) {
++  private async prompt(text: string, m: WaMessage, files?: PromptFile[]) {
      let sessionID: string
      try {
        sessionID = await this.ensureSession()
-@@ -1057,28 +1511,175 @@ class Bridge {
+@@ -1057,28 +1535,175 @@ class Bridge {
        await this.say(`⚠️ ${String(e)}`, m.id)
        return
      }
@@ -976,7 +1000,7 @@ index faac4a7..4282b75 100644
 +      this.awaiting.set(sessionID, wait)
 +      if (this.host.multiProject) this.startTyping(sessionID, wait.wamid, false)
 +    }
-+    const error = await this.host.prompt(sessionID, text, this.state.models[sessionID], wait.inputID, file)
++    const error = await this.host.prompt(sessionID, text, this.state.models[sessionID], wait.inputID, files)
      if (error) {
 -      this.awaiting.delete(sessionID)
 -      await this.say(`⚠️ opencode rejected the prompt: ${error}`, m.id)
@@ -1143,7 +1167,7 @@ index faac4a7..4282b75 100644
    private stopTyping(sessionID: string) {
      const t = this.typing.get(sessionID)
      if (t) clearInterval(t)
-@@ -1099,23 +1700,106 @@ class Bridge {
+@@ -1099,23 +1724,106 @@ class Bridge {
      return id
    }
  
@@ -1185,7 +1209,13 @@ index faac4a7..4282b75 100644
 +
 +  private advanceReply(sessionID: string, wait: AwaitedReply) {
 +    if (this.awaiting.get(sessionID) !== wait) return
-+    this.stopTyping(sessionID)
+     this.stopTyping(sessionID)
+-    const reply = await this.host.finalReply(sessionID, wait.since)
+-    let text = reply.text
+-    const err = reply.error ?? hint
+-    if (err) text = `${text ? text + "\n\n" : ""}⚠️ ${err}`
+-    if (!text) text = "✅ Done (no text reply)."
+-    await this.sendLong(text, wait.wamid)
 +    const next = wait.queue?.shift()
 +    if (!next) {
 +      this.awaiting.delete(sessionID)
@@ -1222,13 +1252,7 @@ index faac4a7..4282b75 100644
 +  private async finishReply(sessionID: string, wait: AwaitedReply, hint?: string, until?: number, confirmedReply?: FinalReply) {
 +    if (wait.finishing || this.waitingForReply(sessionID) !== wait) return
 +    wait.finishing = true
-     this.stopTyping(sessionID)
--    const reply = await this.host.finalReply(sessionID, wait.since)
--    let text = reply.text
--    const err = reply.error ?? hint
--    if (err) text = `${text ? text + "\n\n" : ""}⚠️ ${err}`
--    if (!text) text = "✅ Done (no text reply)."
--    await this.sendLong(text, wait.wamid)
++    this.stopTyping(sessionID)
 +    const sending = wait.progress?.sending
 +    wait.progress = undefined // A snapshot already in flight must not send after the final reply.
 +    try {
@@ -1261,7 +1285,7 @@ index faac4a7..4282b75 100644
      let parts = chunk(toWhatsApp(text))
      if (parts.length > MAX_CHUNKS) {
        parts = parts.slice(0, MAX_CHUNKS)
-@@ -1123,17 +1807,17 @@ class Bridge {
+@@ -1123,17 +1831,17 @@ class Bridge {
      }
      for (let i = 0; i < parts.length; i++) {
        const suffix = parts.length > 1 ? `\n(${i + 1}/${parts.length})` : ""
@@ -1282,7 +1306,7 @@ index faac4a7..4282b75 100644
      if (!wamid) {
        this.wamidByRequest.delete(p.id)
        return
-@@ -1181,7 +1865,7 @@ class Bridge {
+@@ -1181,7 +1889,7 @@ class Bridge {
     * Resolves to true when the question was sent to WhatsApp.
     */
    async askQuestion(req: QuestionRequest): Promise<boolean> {
@@ -1291,7 +1315,7 @@ index faac4a7..4282b75 100644
      if (this.questionsById.has(req.id)) return true
      if (this.opts.forward === "whatsapp" && !(await this.isCurrent(req.sessionID))) return false
      const state: QuestionState = { req, index: 0, answers: [] }
-@@ -1257,10 +1941,16 @@ class Bridge {
+@@ -1257,10 +1965,16 @@ class Bridge {
      const lines = shown.map((x, i) => {
        const mark = current && modelKey(current.model) === modelKey(x) ? "▶️ " : ""
        const star = def && modelKey(def) === modelKey(x) ? " ⭐" : ""
@@ -1310,7 +1334,7 @@ index faac4a7..4282b75 100644
    }
  
    private async model(arg: string, m: WaMessage) {
-@@ -1325,9 +2015,25 @@ class Bridge {
+@@ -1325,9 +2039,25 @@ class Bridge {
    // ------------------------------------------------------------ commands
  
    private async command(text: string, m: WaMessage) {
@@ -1339,7 +1363,7 @@ index faac4a7..4282b75 100644
        case "/new": {
          const created = await this.host.createSession(arg || "WhatsApp", this.cwd())
          if (!created) return void (await this.say("⚠️ Could not create a session.", m.id))
-@@ -1378,6 +2084,22 @@ class Bridge {
+@@ -1378,6 +2108,22 @@ class Bridge {
          return this.models(arg, m)
        case "/model":
          return this.model(arg, m)
@@ -1362,7 +1386,7 @@ index faac4a7..4282b75 100644
        case "/stop": {
          const id = this.current()
          if (!id) return void (await this.say("No active session.", m.id))
-@@ -1399,68 +2121,200 @@ class Bridge {
+@@ -1399,68 +2145,200 @@ class Bridge {
            m.id,
          ))
        }
@@ -1607,7 +1631,7 @@ index faac4a7..4282b75 100644
    // The V1 SDK has no question methods; its underlying request client already carries the
    // server URL, directory and auth, so post to the question routes directly.
    const raw = (input.client as any)._client
-@@ -1476,36 +2330,47 @@ const server: PluginV1 = async (input, options) => {
+@@ -1476,36 +2354,47 @@ const server: PluginV1 = async (input, options) => {
    return {
      event: async ({ event }) => {
        const e = event as unknown as { type: string; properties: any }
@@ -1674,7 +1698,7 @@ index faac4a7..4282b75 100644
  ]
  const V2_FORM_EVENTS = ["form.created", "form.replied", "form.cancelled"]
  
-@@ -1514,9 +2379,9 @@ async function setup(ctx: ContextV2) {
+@@ -1514,9 +2403,9 @@ async function setup(ctx: ContextV2) {
    const g = globalThis as any
    const reg: V2Registry = (g[REGISTRY_KEY] ??= new V2Registry())
    reg.add(ctx)
