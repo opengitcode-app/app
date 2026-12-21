@@ -2631,7 +2631,8 @@ var SlackRelay = class {
     if (meta.mode === "external") return agentError(503, 131009, "attachment unavailable", "external file");
     const info = await callSlackForm(this.env.SLACK_BOT_TOKEN, "files.info", { file: meta.file_id });
     if (!info.ok) return agentError(503, 131009, "attachment unavailable", info.error ?? "files.info failed");
-    const file = info.data?.files?.[0];
+    const files = info.data?.files;
+    const file = Array.isArray(files) ? files[0] : info.data?.file;
     const url = typeof file?.url_private_download === "string" ? file.url_private_download : typeof file?.url_private === "string" ? file.url_private : "";
     if (!url) return agentError(503, 131009, "attachment unavailable", "no download url");
     let parsed;
