@@ -1885,6 +1885,25 @@ async function callSlack(token, method, body, maxRetries = 2) {
     };
   }
 }
+async function callSlackForm(token, method, body) {
+  const response = await fetch(`https://slack.com/api/${method}`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${token}`,
+      "content-type": "application/x-www-form-urlencoded"
+    },
+    body: new URLSearchParams(body),
+    signal: AbortSignal.timeout(15e3)
+  }).catch(() => null);
+  if (!response) return { ok: false, status: 0, error: "network_error" };
+  const data = await response.json().catch(() => ({}));
+  return {
+    ok: response.ok && data.ok === true,
+    status: response.status,
+    data,
+    error: typeof data.error === "string" ? data.error : void 0
+  };
+}
 async function authTest(token) {
   const r = await callSlack(token, "auth.test", {});
   if (!r.ok) return null;
@@ -2610,7 +2629,7 @@ var SlackRelay = class {
     }
     if (!meta.file_id) return agentError(404, 131009, "Not found", "No media id for that message");
     if (meta.mode === "external") return agentError(503, 131009, "attachment unavailable", "external file");
-    const info = await callSlack(this.env.SLACK_BOT_TOKEN, "files.info", { file: meta.file_id });
+    const info = await callSlackForm(this.env.SLACK_BOT_TOKEN, "files.info", { file: meta.file_id });
     if (!info.ok) return agentError(503, 131009, "attachment unavailable", info.error ?? "files.info failed");
     const file = info.data?.files?.[0];
     const url = typeof file?.url_private_download === "string" ? file.url_private_download : typeof file?.url_private === "string" ? file.url_private : "";
