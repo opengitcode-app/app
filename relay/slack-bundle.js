@@ -1,24 +1,1832 @@
-var __defProp = Object.defineProperty;
-var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
-
-// ../../../workspaces/.opencode-persistent/opencode/worktree/d8a9ba/do-free-relays/relay/shared/sweep.ts
-function sweepAuthorized(req, secret) {
-  if (!secret || req.method !== "POST") return false;
-  const expected = `Bearer ${secret}`;
-  const actual = req.headers.get("authorization") ?? "";
-  if (actual.length !== expected.length) return false;
-  let mismatch = 0;
-  for (let i = 0; i < expected.length; i++) {
-    mismatch |= actual.charCodeAt(i) ^ expected.charCodeAt(i);
-  }
-  return mismatch === 0;
-}
-__name(sweepAuthorized, "sweepAuthorized");
-
-// ../../../workspaces/.opencode-persistent/opencode/worktree/d8a9ba/do-free-relays/relay/shared/schema.ts
+// ../shared/src/schema.ts
+var QUEUE_COLUMNS = `seq, connection_id, link_id, account, wa_message_id, chat_jid,
+  sender_id, thread_ts, text, message_ts, event_type, notified, context_id,
+  media_mime, media_name, media_voice, media_meta`;
+var QUEUE_DEFINITION = `(
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  connection_id TEXT NOT NULL,
+  link_id TEXT NOT NULL,
+  account TEXT NOT NULL,
+  wa_message_id TEXT NOT NULL,
+  chat_jid TEXT NOT NULL,
+  sender_id TEXT,
+  thread_ts TEXT,
+  text TEXT NOT NULL DEFAULT '',
+  message_ts INTEGER NOT NULL,
+  event_type TEXT NOT NULL DEFAULT 'notify',
+  notified INTEGER NOT NULL DEFAULT 0,
+  context_id TEXT,
+  media_mime TEXT,
+  media_name TEXT,
+  media_voice INTEGER NOT NULL DEFAULT 0,
+  media_meta TEXT,
+  UNIQUE (connection_id, link_id, chat_jid, wa_message_id)
+)`;
+var QUEUE_INDEXES = [
+  `CREATE INDEX IF NOT EXISTS relay_queue_link_seq
+    ON relay_queue (connection_id, link_id, seq)`,
+  `CREATE INDEX IF NOT EXISTS relay_queue_unnotified
+    ON relay_queue (connection_id, link_id, seq) WHERE notified = 0`,
+  `CREATE INDEX IF NOT EXISTS relay_queue_age
+    ON relay_queue (connection_id, message_ts)`,
+  `CREATE INDEX IF NOT EXISTS relay_queue_pending
+    ON relay_queue (connection_id, notified, message_ts, link_id)
+    WHERE notified IN (0, 2)`
+];
+var QUEUE_SCOPE_MIGRATION = [
+  `CREATE TABLE relay_queue_scoped ${QUEUE_DEFINITION}`,
+  `INSERT OR IGNORE INTO relay_queue_scoped (${QUEUE_COLUMNS}) SELECT ${QUEUE_COLUMNS} FROM relay_queue ORDER BY seq`,
+  // Deleted rows may have advanced the cursor past the highest surviving seq.
+  `DELETE FROM sqlite_sequence WHERE name = 'relay_queue_scoped'`,
+  `UPDATE sqlite_sequence SET name = 'relay_queue_scoped' WHERE name = 'relay_queue'`,
+  `DROP TABLE relay_queue`,
+  `ALTER TABLE relay_queue_scoped RENAME TO relay_queue`,
+  ...QUEUE_INDEXES
+];
+var SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS relay_meta (
+    connection_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (connection_id, key)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS relay_link (
+    connection_id TEXT NOT NULL,
+    link_id TEXT NOT NULL,
+    feed_id TEXT NOT NULL DEFAULT '',
+    bearer_hash TEXT NOT NULL,
+    chat_jid TEXT,
+    auto_wake INTEGER NOT NULL DEFAULT 1,
+    workspace_id TEXT,
+    owner_user_id TEXT,
+    bind_pending INTEGER NOT NULL DEFAULT 0,
+    bind_expires_at INTEGER,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (connection_id, link_id)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS relay_link_bearer
+    ON relay_link (connection_id, bearer_hash, link_id)`,
+  `CREATE TABLE IF NOT EXISTS relay_bind (
+    connection_id TEXT NOT NULL,
+    link_id TEXT NOT NULL,
+    bound_at INTEGER NOT NULL DEFAULT 0,
+    bind_cursor INTEGER,
+    operation_id TEXT,
+    PRIMARY KEY (connection_id, link_id)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS relay_queue ${QUEUE_DEFINITION}`,
+  ...QUEUE_INDEXES,
+  `CREATE TABLE IF NOT EXISTS relay_seen (
+    connection_id TEXT NOT NULL,
+    seen_key TEXT NOT NULL,
+    seen_at INTEGER NOT NULL,
+    PRIMARY KEY (connection_id, seen_key)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS relay_seen_at
+    ON relay_seen (connection_id, seen_at)`,
+  `CREATE TABLE IF NOT EXISTS relay_placeholder (
+    connection_id TEXT NOT NULL,
+    link_id TEXT NOT NULL,
+    prompt_ts TEXT NOT NULL DEFAULT '',
+    message_id TEXT,
+    chat_jid TEXT NOT NULL,
+    thread_ts TEXT,
+    created_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    last_edit_at INTEGER NOT NULL,
+    last_text TEXT NOT NULL DEFAULT '',
+    gen INTEGER NOT NULL DEFAULT 0,
+    closed_at INTEGER,
+    PRIMARY KEY (connection_id, link_id, prompt_ts)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS relay_placeholder_age
+    ON relay_placeholder (connection_id, last_seen_at)`,
+  `CREATE TABLE IF NOT EXISTS relay_perm (
+    connection_id TEXT NOT NULL,
+    link_id TEXT NOT NULL,
+    perm_key TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    chat_jid TEXT NOT NULL,
+    message_id TEXT,
+    wamid TEXT,
+    thread_ts TEXT,
+    expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (connection_id, perm_key)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS relay_perm_request
+    ON relay_perm (connection_id, link_id, request_id)`,
+  `CREATE INDEX IF NOT EXISTS relay_perm_expires
+    ON relay_perm (connection_id, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS relay_rate (
+    connection_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    window_start INTEGER NOT NULL,
+    count INTEGER NOT NULL,
+    PRIMARY KEY (connection_id, scope_key)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS relay_rate_window
+    ON relay_rate (connection_id, window_start)`,
+  `CREATE TABLE IF NOT EXISTS relay_metrics (
+    connection_id TEXT PRIMARY KEY,
+    signature_failures INTEGER NOT NULL DEFAULT 0,
+    url_verifications INTEGER NOT NULL DEFAULT 0,
+    last_event_at TEXT,
+    last_verification_at TEXT,
+    last_interaction_at TEXT,
+    last_signature_failure_at TEXT,
+    updated_at INTEGER NOT NULL
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS relay_wake (
+    connection_id TEXT NOT NULL,
+    link_id TEXT NOT NULL,
+    last_wake_at INTEGER NOT NULL DEFAULT 0,
+    wake_attempts INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (connection_id, link_id)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS relay_lock (
+    connection_id TEXT NOT NULL,
+    lock_key TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    expires_at INTEGER NOT NULL,
+    acquired_at INTEGER NOT NULL,
+    PRIMARY KEY (connection_id, lock_key)
+  ) WITHOUT ROWID`,
+  `CREATE INDEX IF NOT EXISTS relay_lock_expires
+    ON relay_lock (connection_id, expires_at)`,
+  `CREATE TABLE IF NOT EXISTS relay_poll (
+    connection_id TEXT NOT NULL,
+    link_id TEXT NOT NULL,
+    poll_gen INTEGER NOT NULL DEFAULT 0,
+    last_poll_at INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (connection_id, link_id)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS relay_identity (
+    connection_id TEXT NOT NULL,
+    identity_key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (connection_id, identity_key)
+  ) WITHOUT ROWID`,
+  `CREATE TABLE IF NOT EXISTS relay_target (
+    connection_id TEXT PRIMARY KEY,
+    script_name TEXT NOT NULL,
+    relay_url TEXT NOT NULL,
+    sweep_url TEXT NOT NULL,
+    provider TEXT,
+    updated_at INTEGER NOT NULL
+  ) WITHOUT ROWID`
+];
+var SCHEMA_SQL = SCHEMA_STATEMENTS.join(";\n") + ";";
 var D1_BUNDLE_MARKER = "opengitcode-relay-d1-v1";
+var CLEANUP_TABLES = [
+  "relay_meta",
+  "relay_link",
+  "relay_bind",
+  "relay_queue",
+  "relay_seen",
+  "relay_placeholder",
+  "relay_perm",
+  "relay_rate",
+  "relay_metrics",
+  "relay_wake",
+  "relay_lock",
+  "relay_poll",
+  "relay_identity",
+  "relay_target"
+];
+var CLEANUP_STATEMENTS = CLEANUP_TABLES.map(
+  (table) => `DELETE FROM ${table} WHERE connection_id = ?`
+);
+var CLEANUP_SQL = CLEANUP_STATEMENTS.join(";\n") + ";";
+var QUEUE_RETENTION_SEC = 7 * 24 * 3600;
+var SEEN_RETENTION_MS = 7 * 24 * 3600 * 1e3;
+var SEEN_MAX_ROWS = 1e5;
+var BIND_CURSOR_GRACE_MS = 5 * 6e4;
+var BIND_WINDOW_MS = 10 * 6e4;
+var PLACEHOLDER_TTL_MS = 10 * 6e4;
+var PLACEHOLDER_QUIET_MS = 2e3;
+var PERM_TTL_MS = 10 * 6e4;
+var RATE_LIMIT_PER_MIN = 60;
+var TEAM_RATE_LIMIT_PER_MIN = 240;
+var EDIT_COALESCE_MS = 1200;
+var WAKE_THROTTLE_MS = 9e4;
+var WAKE_MAX_ATTEMPTS = 3;
+var STALE_QUEUE_SEC = 120;
+var POLL_HOLD_MS = 15e3;
+var POLL_TICK_MS = 2e3;
+var POLL_TIMEOUT_CAP_MS = 25e3;
+var LEASE_TTL_MS = 3e4;
 
-// ../../../workspaces/.opencode-persistent/opencode/worktree/d8a9ba/do-free-relays/relay/slack/src/commands.ts
+// ../shared/src/store.ts
+function resultRows(result) {
+  return result?.results ?? [];
+}
+function firstRow(result) {
+  return resultRows(result)[0] ?? null;
+}
+function changes(result) {
+  return Number(result?.meta?.changes ?? 0);
+}
+var LINK_COLUMNS = `connection_id, link_id, feed_id, bearer_hash, chat_jid,
+  auto_wake, workspace_id, owner_user_id, bind_pending, bind_expires_at, updated_at`;
+var QUEUE_COLUMNS2 = `seq, connection_id, link_id, account, wa_message_id, chat_jid,
+  sender_id, thread_ts, text, message_ts, event_type, notified, context_id,
+  media_mime, media_name, media_voice, media_meta`;
+var PLACEHOLDER_COLUMNS = `connection_id, link_id, prompt_ts, message_id, chat_jid,
+  thread_ts, created_at, last_seen_at, last_edit_at, last_text, gen, closed_at`;
+var PERM_COLUMNS = `connection_id, link_id, perm_key, request_id, chat_jid,
+  message_id, wamid, thread_ts, expires_at, created_at`;
+var TARGET_COLUMNS = `connection_id, script_name, relay_url, sweep_url, provider, updated_at`;
+var RelayStore = class {
+  constructor(db, connectionId, clock = Date.now) {
+    this.db = db;
+    this.connectionId = connectionId;
+    this.clock = clock;
+  }
+  all(sql, ...params) {
+    return this.db.prepare(sql).bind(...params).all();
+  }
+  run(sql, ...params) {
+    return this.db.prepare(sql).bind(...params).run();
+  }
+  statement(sql, ...params) {
+    return this.db.prepare(sql).bind(this.connectionId, ...params);
+  }
+  // ---------- meta ----------
+  async getMeta(key) {
+    const row = firstRow(
+      await this.all(
+        "SELECT value FROM relay_meta WHERE connection_id = ? AND key = ?",
+        this.connectionId,
+        key
+      )
+    );
+    return row?.value ?? null;
+  }
+  async putMeta(key, value) {
+    await this.all(
+      `INSERT INTO relay_meta (connection_id, key, value) VALUES (?, ?, ?)
+       ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value`,
+      this.connectionId,
+      key,
+      value
+    );
+  }
+  async deleteMeta(key) {
+    return changes(
+      await this.run(
+        "DELETE FROM relay_meta WHERE connection_id = ? AND key = ?",
+        this.connectionId,
+        key
+      )
+    );
+  }
+  // ---------- links ----------
+  linkStatement(input, nowMs) {
+    const updatedAt = input.updatedAt ?? nowMs;
+    return this.db.prepare(
+      `INSERT INTO relay_link (${LINK_COLUMNS})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(connection_id, link_id) DO UPDATE SET
+           feed_id = excluded.feed_id,
+           bearer_hash = excluded.bearer_hash,
+           chat_jid = excluded.chat_jid,
+           auto_wake = excluded.auto_wake,
+           workspace_id = excluded.workspace_id,
+           owner_user_id = excluded.owner_user_id,
+           bind_pending = excluded.bind_pending,
+           bind_expires_at = excluded.bind_expires_at,
+           updated_at = excluded.updated_at
+         RETURNING ${LINK_COLUMNS}`
+    ).bind(
+      this.connectionId,
+      input.linkId,
+      input.feedId ?? "",
+      input.bearerHash,
+      input.chatJid ?? null,
+      input.autoWake === false ? 0 : 1,
+      input.workspaceId ?? null,
+      input.ownerUserId ?? null,
+      input.bindPending ? 1 : 0,
+      input.bindExpiresAt ?? null,
+      updatedAt
+    );
+  }
+  async upsertLink(input) {
+    const row = firstRow(await this.linkStatement(input, this.clock()).all());
+    if (!row) throw new Error("link upsert returned no row");
+    return row;
+  }
+  async getLink(linkId) {
+    return firstRow(
+      await this.all(
+        `SELECT ${LINK_COLUMNS} FROM relay_link WHERE connection_id = ? AND link_id = ?`,
+        this.connectionId,
+        linkId
+      )
+    );
+  }
+  async listLinks() {
+    return resultRows(
+      await this.all(
+        `SELECT ${LINK_COLUMNS} FROM relay_link WHERE connection_id = ? ORDER BY link_id ASC`,
+        this.connectionId
+      )
+    );
+  }
+  async findLinkByBearerHash(bearerHash) {
+    return firstRow(
+      await this.all(
+        `SELECT ${LINK_COLUMNS} FROM relay_link
+         WHERE connection_id = ? AND bearer_hash = ? ORDER BY link_id ASC LIMIT 1`,
+        this.connectionId,
+        bearerHash
+      )
+    );
+  }
+  async findLinkByChat(chatJid) {
+    return firstRow(
+      await this.all(
+        `SELECT ${LINK_COLUMNS} FROM relay_link
+         WHERE connection_id = ? AND chat_jid = ? ORDER BY link_id ASC LIMIT 1`,
+        this.connectionId,
+        chatJid
+      )
+    );
+  }
+  async deleteLink(linkId) {
+    return changes(
+      await this.run(
+        "DELETE FROM relay_link WHERE connection_id = ? AND link_id = ?",
+        this.connectionId,
+        linkId
+      )
+    );
+  }
+  async replaceLinks(links, version) {
+    const nowMs = this.clock();
+    const statements = [
+      this.db.prepare("DELETE FROM relay_link WHERE connection_id = ?").bind(this.connectionId),
+      ...links.map((link) => this.linkStatement(link, nowMs))
+    ];
+    if (version !== void 0) {
+      statements.push(
+        this.db.prepare(
+          `INSERT INTO relay_meta (connection_id, key, value) VALUES (?, 'links_version', ?)
+             ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value`
+        ).bind(this.connectionId, String(version))
+      );
+    }
+    await this.db.batch(statements);
+  }
+  async expirePendingLinks(nowMs = this.clock()) {
+    return changes(
+      await this.run(
+        `UPDATE relay_link SET bind_pending = 0, bind_expires_at = NULL, updated_at = ?
+         WHERE connection_id = ? AND bind_pending = 1 AND chat_jid IS NULL
+           AND bind_expires_at IS NOT NULL AND bind_expires_at <= ?`,
+        nowMs,
+        this.connectionId,
+        nowMs
+      )
+    );
+  }
+  // ---------- bind state ----------
+  async getBind(linkId) {
+    return firstRow(
+      await this.all(
+        `SELECT connection_id, link_id, bound_at, bind_cursor, operation_id
+         FROM relay_bind WHERE connection_id = ? AND link_id = ?`,
+        this.connectionId,
+        linkId
+      )
+    );
+  }
+  async putBind(linkId, input) {
+    const row = firstRow(
+      await this.all(
+        `INSERT INTO relay_bind (connection_id, link_id, bound_at, bind_cursor, operation_id)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(connection_id, link_id) DO UPDATE SET
+           bound_at = excluded.bound_at,
+           bind_cursor = excluded.bind_cursor,
+           operation_id = excluded.operation_id
+         RETURNING connection_id, link_id, bound_at, bind_cursor, operation_id`,
+        this.connectionId,
+        linkId,
+        input.boundAt,
+        input.bindCursor ?? null,
+        input.operationId ?? null
+      )
+    );
+    if (!row) throw new Error("bind upsert returned no row");
+    return row;
+  }
+  async clearBindCursor(linkId) {
+    return changes(
+      await this.run(
+        `UPDATE relay_bind SET bind_cursor = NULL
+         WHERE connection_id = ? AND link_id = ? AND bind_cursor IS NOT NULL`,
+        this.connectionId,
+        linkId
+      )
+    );
+  }
+  async clearBinds() {
+    return changes(
+      await this.run(
+        "DELETE FROM relay_bind WHERE connection_id = ?",
+        this.connectionId
+      )
+    );
+  }
+  // ---------- queue ----------
+  async enqueue(input) {
+    const row = firstRow(await this.enqueueStatement(input).all());
+    return { inserted: Boolean(row), seq: row?.seq ?? null };
+  }
+  enqueueStatement(input, afterClaim = false) {
+    return this.statement(
+      `INSERT OR IGNORE INTO relay_queue
+         (connection_id, link_id, account, wa_message_id, chat_jid, sender_id,
+          thread_ts, text, message_ts, event_type, notified, context_id,
+          media_mime, media_name, media_voice, media_meta)
+       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?
+       WHERE ${afterClaim ? "changes() > 0" : "1"}
+       RETURNING seq`,
+      input.linkId,
+      input.account,
+      input.id,
+      input.chatJid,
+      input.senderId ?? null,
+      input.threadTs ?? null,
+      input.text,
+      input.messageTs,
+      input.eventType ?? "notify",
+      input.contextId ?? null,
+      input.mediaMime ?? null,
+      input.mediaName ?? null,
+      input.mediaVoice ? 1 : 0,
+      input.mediaMeta ?? null
+    );
+  }
+  async queueAfter(linkId, cursor, limit) {
+    const cap = Math.max(1, Math.min(Math.floor(limit), 100));
+    return resultRows(
+      await this.all(
+        `SELECT ${QUEUE_COLUMNS2} FROM relay_queue
+         WHERE connection_id = ? AND link_id = ? AND seq > ?
+         ORDER BY seq ASC LIMIT ?`,
+        this.connectionId,
+        linkId,
+        cursor,
+        cap
+      )
+    );
+  }
+  async maxSeq(linkId) {
+    const row = firstRow(
+      await this.all(
+        `SELECT MAX(seq) AS m FROM relay_queue
+         WHERE connection_id = ? AND link_id = ?`,
+        this.connectionId,
+        linkId
+      )
+    );
+    return Number(row?.m ?? 0);
+  }
+  async queueByMessageId(linkId, messageId) {
+    return firstRow(
+      await this.all(
+        `SELECT ${QUEUE_COLUMNS2} FROM relay_queue
+         WHERE connection_id = ? AND link_id = ? AND wa_message_id = ?
+         ORDER BY seq DESC LIMIT 1`,
+        this.connectionId,
+        linkId,
+        messageId
+      )
+    );
+  }
+  async queueMedia(linkId, messageId) {
+    return firstRow(
+      await this.all(
+        `SELECT media_mime, media_meta FROM relay_queue
+         WHERE connection_id = ? AND link_id = ? AND wa_message_id = ?
+           AND media_meta IS NOT NULL
+         ORDER BY seq DESC LIMIT 1`,
+        this.connectionId,
+        linkId,
+        messageId
+      )
+    );
+  }
+  async unnotified(linkId, limit = 50) {
+    const cap = Math.max(1, Math.min(Math.floor(limit), 100));
+    return resultRows(
+      await this.all(
+        `SELECT ${QUEUE_COLUMNS2} FROM relay_queue
+         WHERE connection_id = ? AND link_id = ? AND notified = 0
+         ORDER BY seq ASC LIMIT ?`,
+        this.connectionId,
+        linkId,
+        cap
+      )
+    );
+  }
+  async pendingCount(linkId) {
+    const row = firstRow(
+      await this.all(
+        `SELECT COUNT(*) AS c FROM relay_queue
+         WHERE connection_id = ? AND link_id = ? AND notified = 0`,
+        this.connectionId,
+        linkId
+      )
+    );
+    return Number(row?.c ?? 0);
+  }
+  async markNotified(seqs) {
+    if (!seqs.length) return 0;
+    const clean = seqs.filter((seq) => Number.isSafeInteger(seq));
+    if (!clean.length) return 0;
+    const placeholders = clean.map(() => "?").join(", ");
+    return changes(
+      await this.run(
+        `UPDATE relay_queue SET notified = 1
+         WHERE connection_id = ? AND notified = 0 AND seq IN (${placeholders})`,
+        this.connectionId,
+        ...clean
+      )
+    );
+  }
+  async staleUnnotified(linkId, nowMs = this.clock(), limit = 50) {
+    const cutoffSec = Math.floor(nowMs / 1e3) - 120;
+    const cap = Math.max(1, Math.min(Math.floor(limit), 100));
+    return resultRows(
+      await this.all(
+        `SELECT ${QUEUE_COLUMNS2} FROM relay_queue
+         WHERE connection_id = ? AND link_id = ? AND notified = 0 AND message_ts < ?
+         ORDER BY seq ASC LIMIT ?`,
+        this.connectionId,
+        linkId,
+        cutoffSec,
+        cap
+      )
+    );
+  }
+  async trimQueue(nowMs = this.clock(), maxAgeSec = QUEUE_RETENTION_SEC) {
+    const cutoffSec = Math.floor(nowMs / 1e3) - maxAgeSec;
+    return changes(
+      await this.run(
+        `DELETE FROM relay_queue WHERE connection_id = ? AND message_ts < ?`,
+        this.connectionId,
+        cutoffSec
+      )
+    );
+  }
+  async clearQueue(linkId) {
+    if (linkId) {
+      return changes(
+        await this.run(
+          "DELETE FROM relay_queue WHERE connection_id = ? AND link_id = ?",
+          this.connectionId,
+          linkId
+        )
+      );
+    }
+    return changes(
+      await this.run("DELETE FROM relay_queue WHERE connection_id = ?", this.connectionId)
+    );
+  }
+  // ---------- dedupe ----------
+  async claimSeen(key, nowMs = this.clock()) {
+    return changes(
+      await this.run(
+        `INSERT OR IGNORE INTO relay_seen (connection_id, seen_key, seen_at)
+           VALUES (?, ?, ?)`,
+        this.connectionId,
+        key,
+        nowMs
+      )
+    ) > 0;
+  }
+  async hasSeen(key) {
+    const row = firstRow(
+      await this.all(
+        "SELECT seen_key FROM relay_seen WHERE connection_id = ? AND seen_key = ?",
+        this.connectionId,
+        key
+      )
+    );
+    return Boolean(row);
+  }
+  async trimSeen(nowMs = this.clock(), maxRows = SEEN_MAX_ROWS, retentionMs = SEEN_RETENTION_MS) {
+    let removed = changes(
+      await this.run(
+        "DELETE FROM relay_seen WHERE connection_id = ? AND seen_at < ?",
+        this.connectionId,
+        nowMs - retentionMs
+      )
+    );
+    if (maxRows > 0) {
+      const count = firstRow(
+        await this.all(
+          "SELECT COUNT(*) AS c FROM relay_seen WHERE connection_id = ?",
+          this.connectionId
+        )
+      );
+      const excess = Number(count?.c ?? 0) - maxRows;
+      if (excess > 0) {
+        removed += changes(
+          await this.run(
+            `DELETE FROM relay_seen
+             WHERE connection_id = ? AND seen_key IN (
+               SELECT seen_key FROM relay_seen
+               WHERE connection_id = ? ORDER BY seen_at ASC, seen_key ASC LIMIT ?
+             )`,
+            this.connectionId,
+            this.connectionId,
+            excess
+          )
+        );
+      }
+    }
+    return removed;
+  }
+  async clearSeen() {
+    return changes(
+      await this.run("DELETE FROM relay_seen WHERE connection_id = ?", this.connectionId)
+    );
+  }
+  // ---------- placeholders ----------
+  async getPlaceholder(linkId, promptTs) {
+    return firstRow(
+      await this.all(
+        `SELECT ${PLACEHOLDER_COLUMNS} FROM relay_placeholder
+         WHERE connection_id = ? AND link_id = ? AND prompt_ts = ?`,
+        this.connectionId,
+        linkId,
+        promptTs
+      )
+    );
+  }
+  async putPlaceholder(input) {
+    const nowMs = this.clock();
+    const row = firstRow(
+      await this.all(
+        `INSERT INTO relay_placeholder (${PLACEHOLDER_COLUMNS})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(connection_id, link_id, prompt_ts) DO UPDATE SET
+           message_id = excluded.message_id,
+           chat_jid = excluded.chat_jid,
+           thread_ts = excluded.thread_ts,
+           last_seen_at = excluded.last_seen_at,
+           last_edit_at = excluded.last_edit_at,
+           last_text = excluded.last_text,
+           gen = excluded.gen,
+           closed_at = excluded.closed_at
+         RETURNING ${PLACEHOLDER_COLUMNS}`,
+        this.connectionId,
+        input.linkId,
+        input.promptTs ?? "",
+        input.messageId ?? null,
+        input.chatJid,
+        input.threadTs ?? null,
+        input.createdAt ?? nowMs,
+        input.lastSeenAt ?? nowMs,
+        input.lastEditAt ?? nowMs,
+        input.lastText ?? "",
+        input.gen ?? 0,
+        input.closedAt ?? null
+      )
+    );
+    if (!row) throw new Error("placeholder upsert returned no row");
+    return row;
+  }
+  async deletePlaceholder(linkId, promptTs) {
+    return changes(
+      await this.run(
+        `DELETE FROM relay_placeholder
+         WHERE connection_id = ? AND link_id = ? AND prompt_ts = ?`,
+        this.connectionId,
+        linkId,
+        promptTs
+      )
+    );
+  }
+  async deleteExpiredPlaceholders(nowMs = this.clock(), ttlMs = PLACEHOLDER_TTL_MS, limit = 10) {
+    const cap = Math.max(0, Math.floor(limit));
+    if (!cap) return [];
+    const expired = resultRows(
+      await this.all(
+        `SELECT ${PLACEHOLDER_COLUMNS} FROM relay_placeholder
+         WHERE connection_id = ? AND last_seen_at <= ?
+         ORDER BY last_seen_at ASC LIMIT ?`,
+        this.connectionId,
+        nowMs - ttlMs,
+        cap
+      )
+    );
+    if (!expired.length) return [];
+    const results = await this.db.batch(
+      expired.map(
+        (row) => this.db.prepare(
+          `DELETE FROM relay_placeholder
+             WHERE connection_id = ? AND link_id = ? AND prompt_ts = ? AND last_seen_at <= ?
+             RETURNING ${PLACEHOLDER_COLUMNS}`
+        ).bind(
+          this.connectionId,
+          row.link_id,
+          row.prompt_ts,
+          nowMs - ttlMs
+        )
+      )
+    );
+    return results.flatMap((result) => resultRows(result));
+  }
+  async listPlaceholders(linkId) {
+    if (linkId) {
+      return resultRows(
+        await this.all(
+          `SELECT ${PLACEHOLDER_COLUMNS} FROM relay_placeholder
+           WHERE connection_id = ? AND link_id = ? ORDER BY prompt_ts`,
+          this.connectionId,
+          linkId
+        )
+      );
+    }
+    return resultRows(
+      await this.all(
+        `SELECT ${PLACEHOLDER_COLUMNS} FROM relay_placeholder
+         WHERE connection_id = ? ORDER BY link_id, prompt_ts`,
+        this.connectionId
+      )
+    );
+  }
+  async clearPlaceholders() {
+    return changes(
+      await this.run(
+        "DELETE FROM relay_placeholder WHERE connection_id = ?",
+        this.connectionId
+      )
+    );
+  }
+  // ---------- permissions ----------
+  async putPermission(input) {
+    const row = firstRow(
+      await this.all(
+        `INSERT INTO relay_perm (${PERM_COLUMNS})
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(connection_id, perm_key) DO UPDATE SET
+           link_id = excluded.link_id,
+           request_id = excluded.request_id,
+           chat_jid = excluded.chat_jid,
+           message_id = excluded.message_id,
+           wamid = excluded.wamid,
+           thread_ts = excluded.thread_ts,
+           expires_at = excluded.expires_at,
+           created_at = excluded.created_at
+         RETURNING ${PERM_COLUMNS}`,
+        this.connectionId,
+        input.linkId,
+        input.permKey,
+        input.requestId,
+        input.chatJid,
+        input.messageId ?? null,
+        input.wamid ?? null,
+        input.threadTs ?? null,
+        input.expiresAt,
+        input.createdAt ?? this.clock()
+      )
+    );
+    if (!row) throw new Error("permission upsert returned no row");
+    return row;
+  }
+  async getPermission(permKey) {
+    return firstRow(
+      await this.all(
+        `SELECT ${PERM_COLUMNS} FROM relay_perm
+         WHERE connection_id = ? AND perm_key = ?`,
+        this.connectionId,
+        permKey
+      )
+    );
+  }
+  async findPermission(linkId, requestId) {
+    return firstRow(
+      await this.all(
+        `SELECT ${PERM_COLUMNS} FROM relay_perm
+         WHERE connection_id = ? AND link_id = ? AND request_id = ?
+         ORDER BY created_at DESC LIMIT 1`,
+        this.connectionId,
+        linkId,
+        requestId
+      )
+    );
+  }
+  async claimPermission(permKey, nowMs = this.clock()) {
+    const row = firstRow(
+      await this.all(
+        `DELETE FROM relay_perm
+         WHERE connection_id = ? AND perm_key = ?
+         RETURNING ${PERM_COLUMNS}`,
+        this.connectionId,
+        permKey
+      )
+    );
+    if (!row) return { kind: "missing" };
+    if (row.expires_at <= nowMs) return { kind: "expired", row };
+    return { kind: "ok", row };
+  }
+  async deletePermission(permKey) {
+    return changes(
+      await this.run(
+        "DELETE FROM relay_perm WHERE connection_id = ? AND perm_key = ?",
+        this.connectionId,
+        permKey
+      )
+    );
+  }
+  async deleteExpiredPermissions(nowMs = this.clock(), limit = 10) {
+    const cap = Math.max(0, Math.floor(limit));
+    if (!cap) return [];
+    const keys = resultRows(
+      await this.all(
+        `SELECT perm_key FROM relay_perm
+         WHERE connection_id = ? AND expires_at <= ?
+         ORDER BY expires_at ASC LIMIT ?`,
+        this.connectionId,
+        nowMs,
+        cap
+      )
+    );
+    if (!keys.length) return [];
+    const results = await this.db.batch(
+      keys.map(
+        ({ perm_key }) => this.db.prepare(
+          `DELETE FROM relay_perm
+             WHERE connection_id = ? AND perm_key = ? AND expires_at <= ?
+             RETURNING ${PERM_COLUMNS}`
+        ).bind(this.connectionId, perm_key, nowMs)
+      )
+    );
+    return results.flatMap((result) => resultRows(result));
+  }
+  async listPermissions() {
+    return resultRows(
+      await this.all(
+        `SELECT ${PERM_COLUMNS} FROM relay_perm
+         WHERE connection_id = ? ORDER BY created_at ASC`,
+        this.connectionId
+      )
+    );
+  }
+  async clearPermissions() {
+    return changes(
+      await this.run(
+        "DELETE FROM relay_perm WHERE connection_id = ?",
+        this.connectionId
+      )
+    );
+  }
+  // ---------- rate limits ----------
+  async bumpRate(scopeKey, nowMs = this.clock(), limit = Number.POSITIVE_INFINITY) {
+    const windowStart = Math.floor(nowMs / 6e4);
+    const row = firstRow(await this.rateStatement(scopeKey, nowMs).all());
+    const count = Number(row?.count ?? 0);
+    return {
+      limited: count > limit,
+      count,
+      windowStart: Number(row?.window_start ?? windowStart)
+    };
+  }
+  rateStatement(scopeKey, nowMs, cap) {
+    return this.statement(
+      `INSERT INTO relay_rate (connection_id, scope_key, window_start, count)
+         SELECT ?, ?, ?, 1 WHERE ${cap === void 0 ? "1" : "changes() > 0 AND ? > 0"}
+         ON CONFLICT(connection_id, scope_key) DO UPDATE SET
+           count = CASE WHEN relay_rate.window_start = excluded.window_start
+             THEN relay_rate.count + 1 ELSE 1 END,
+           window_start = excluded.window_start
+         ${cap === void 0 ? "" : "WHERE relay_rate.window_start <> excluded.window_start OR relay_rate.count < ?"}
+         RETURNING *`,
+      scopeKey,
+      Math.floor(nowMs / 6e4),
+      ...cap === void 0 ? [] : [cap, cap]
+    );
+  }
+  async getRate(scopeKey) {
+    return firstRow(
+      await this.all(
+        `SELECT connection_id, scope_key, window_start, count
+         FROM relay_rate WHERE connection_id = ? AND scope_key = ?`,
+        this.connectionId,
+        scopeKey
+      )
+    );
+  }
+  async trimRates(nowMs = this.clock(), keepMinutes = 2) {
+    const cutoff = Math.floor(nowMs / 6e4) - Math.max(1, keepMinutes);
+    return changes(
+      await this.run(
+        "DELETE FROM relay_rate WHERE connection_id = ? AND window_start < ?",
+        this.connectionId,
+        cutoff
+      )
+    );
+  }
+  // ---------- metrics ----------
+  async getMetrics() {
+    const row = firstRow(
+      await this.all(
+        `SELECT connection_id, signature_failures, url_verifications,
+                last_event_at, last_verification_at, last_interaction_at,
+                last_signature_failure_at, updated_at
+         FROM relay_metrics WHERE connection_id = ?`,
+        this.connectionId
+      )
+    );
+    return {
+      signatureFailures: Number(row?.signature_failures ?? 0),
+      urlVerifications: Number(row?.url_verifications ?? 0),
+      lastEventAt: row?.last_event_at ?? null,
+      lastVerificationAt: row?.last_verification_at ?? null,
+      lastInteractionAt: row?.last_interaction_at ?? null,
+      lastSignatureFailureAt: row?.last_signature_failure_at ?? null
+    };
+  }
+  async recordMetric(kind, nowMs = this.clock()) {
+    const iso = new Date(nowMs).toISOString();
+    if (kind === "signature_failure") {
+      await this.run(
+        `INSERT INTO relay_metrics
+           (connection_id, signature_failures, url_verifications, last_signature_failure_at, updated_at)
+         VALUES (?, 1, 0, ?, ?)
+         ON CONFLICT(connection_id) DO UPDATE SET
+           signature_failures = relay_metrics.signature_failures + 1,
+           last_signature_failure_at = excluded.last_signature_failure_at,
+           updated_at = excluded.updated_at`,
+        this.connectionId,
+        iso,
+        nowMs
+      );
+    } else if (kind === "url_verification") {
+      await this.run(
+        `INSERT INTO relay_metrics
+           (connection_id, signature_failures, url_verifications, last_verification_at, updated_at)
+         VALUES (?, 0, 1, ?, ?)
+         ON CONFLICT(connection_id) DO UPDATE SET
+           url_verifications = relay_metrics.url_verifications + 1,
+           last_verification_at = excluded.last_verification_at,
+           updated_at = excluded.updated_at`,
+        this.connectionId,
+        iso,
+        nowMs
+      );
+    } else if (kind === "event") {
+      await this.run(
+        `INSERT INTO relay_metrics
+           (connection_id, signature_failures, url_verifications, last_event_at, updated_at)
+         VALUES (?, 0, 0, ?, ?)
+         ON CONFLICT(connection_id) DO UPDATE SET
+           last_event_at = excluded.last_event_at,
+           updated_at = excluded.updated_at`,
+        this.connectionId,
+        iso,
+        nowMs
+      );
+    } else {
+      await this.run(
+        `INSERT INTO relay_metrics
+           (connection_id, signature_failures, url_verifications, last_interaction_at, updated_at)
+         VALUES (?, 0, 0, ?, ?)
+         ON CONFLICT(connection_id) DO UPDATE SET
+           last_interaction_at = excluded.last_interaction_at,
+           updated_at = excluded.updated_at`,
+        this.connectionId,
+        iso,
+        nowMs
+      );
+    }
+  }
+  // ---------- wake state ----------
+  async getWake(linkId) {
+    return firstRow(
+      await this.all(
+        `SELECT connection_id, link_id, last_wake_at, wake_attempts, updated_at
+         FROM relay_wake WHERE connection_id = ? AND link_id = ?`,
+        this.connectionId,
+        linkId
+      )
+    );
+  }
+  async claimWake(linkId, nowMs = this.clock(), throttleMs = WAKE_THROTTLE_MS) {
+    const row = firstRow(
+      await this.all(
+        `INSERT INTO relay_wake (connection_id, link_id, last_wake_at, wake_attempts, updated_at)
+         VALUES (?, ?, ?, 0, ?)
+         ON CONFLICT(connection_id, link_id) DO UPDATE SET
+           last_wake_at = excluded.last_wake_at,
+           updated_at = excluded.updated_at
+         WHERE relay_wake.last_wake_at <= ?
+         RETURNING last_wake_at`,
+        this.connectionId,
+        linkId,
+        nowMs,
+        nowMs,
+        nowMs - throttleMs
+      )
+    );
+    return Boolean(row);
+  }
+  async incrementWakeAttempts(linkId, nowMs = this.clock()) {
+    const row = firstRow(
+      await this.all(
+        `INSERT INTO relay_wake (connection_id, link_id, last_wake_at, wake_attempts, updated_at)
+         VALUES (?, ?, 0, 1, ?)
+         ON CONFLICT(connection_id, link_id) DO UPDATE SET
+           wake_attempts = relay_wake.wake_attempts + 1,
+           updated_at = excluded.updated_at
+         RETURNING wake_attempts`,
+        this.connectionId,
+        linkId,
+        nowMs
+      )
+    );
+    return Number(row?.wake_attempts ?? 0);
+  }
+  async resetWakeAttempts(linkId) {
+    return changes(
+      await this.run(
+        `UPDATE relay_wake SET wake_attempts = 0
+         WHERE connection_id = ? AND link_id = ? AND wake_attempts > 0`,
+        this.connectionId,
+        linkId
+      )
+    );
+  }
+  // ---------- identity ----------
+  async getIdentity(identityKey) {
+    const row = firstRow(
+      await this.all(
+        `SELECT value_json FROM relay_identity
+         WHERE connection_id = ? AND identity_key = ?`,
+        this.connectionId,
+        identityKey
+      )
+    );
+    if (!row) return null;
+    try {
+      return JSON.parse(row.value_json);
+    } catch {
+      return null;
+    }
+  }
+  async putIdentity(identityKey, value, nowMs = this.clock()) {
+    await this.run(
+      `INSERT INTO relay_identity (connection_id, identity_key, value_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(connection_id, identity_key) DO UPDATE SET
+         value_json = excluded.value_json,
+          updated_at = excluded.updated_at
+        WHERE relay_identity.value_json IS NOT excluded.value_json`,
+      this.connectionId,
+      identityKey,
+      JSON.stringify(value),
+      nowMs
+    );
+  }
+  async deleteIdentity(identityKey) {
+    return changes(
+      await this.run(
+        "DELETE FROM relay_identity WHERE connection_id = ? AND identity_key = ?",
+        this.connectionId,
+        identityKey
+      )
+    );
+  }
+  // ---------- leases ----------
+  async acquireLease(lockKey, owner, ttlMs = LEASE_TTL_MS, nowMs = this.clock()) {
+    const expiresAt = nowMs + Math.max(1, ttlMs);
+    const row = firstRow(
+      await this.all(
+        `INSERT INTO relay_lock (connection_id, lock_key, owner, expires_at, acquired_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(connection_id, lock_key) DO UPDATE SET
+           owner = excluded.owner,
+           expires_at = excluded.expires_at,
+           acquired_at = CASE WHEN relay_lock.owner = excluded.owner
+             THEN relay_lock.acquired_at ELSE excluded.acquired_at END
+         WHERE relay_lock.expires_at <= ? OR relay_lock.owner = excluded.owner
+         RETURNING owner`,
+        this.connectionId,
+        lockKey,
+        owner,
+        expiresAt,
+        nowMs,
+        nowMs
+      )
+    );
+    return row?.owner === owner;
+  }
+  async releaseLease(lockKey, owner) {
+    return changes(
+      await this.run(
+        `DELETE FROM relay_lock
+         WHERE connection_id = ? AND lock_key = ? AND owner = ?`,
+        this.connectionId,
+        lockKey,
+        owner
+      )
+    );
+  }
+  async getLease(lockKey) {
+    return firstRow(
+      await this.all(
+        `SELECT owner, expires_at, acquired_at FROM relay_lock
+         WHERE connection_id = ? AND lock_key = ?`,
+        this.connectionId,
+        lockKey
+      )
+    );
+  }
+  async pruneLocks(nowMs = this.clock()) {
+    return changes(
+      await this.run(
+        "DELETE FROM relay_lock WHERE connection_id = ? AND expires_at <= ?",
+        this.connectionId,
+        nowMs
+      )
+    );
+  }
+  // ---------- polls ----------
+  async startPoll(linkId, nowMs = this.clock()) {
+    const row = firstRow(
+      await this.all(
+        `INSERT INTO relay_poll (connection_id, link_id, poll_gen, last_poll_at)
+         VALUES (?, ?, 1, ?)
+         ON CONFLICT(connection_id, link_id) DO UPDATE SET
+           poll_gen = relay_poll.poll_gen + 1,
+           last_poll_at = excluded.last_poll_at
+         RETURNING poll_gen`,
+        this.connectionId,
+        linkId,
+        nowMs
+      )
+    );
+    if (!row) throw new Error("poll start returned no row");
+    return Number(row.poll_gen);
+  }
+  async getPoll(linkId) {
+    const row = firstRow(
+      await this.all(
+        `SELECT poll_gen, last_poll_at FROM relay_poll
+         WHERE connection_id = ? AND link_id = ?`,
+        this.connectionId,
+        linkId
+      )
+    );
+    return row ? { poll_gen: Number(row.poll_gen), last_poll_at: Number(row.last_poll_at) } : null;
+  }
+  async invalidatePoll(linkId) {
+    return changes(
+      await this.run(
+        `UPDATE relay_poll SET poll_gen = poll_gen + 1
+         WHERE connection_id = ? AND link_id = ?`,
+        this.connectionId,
+        linkId
+      )
+    );
+  }
+  async pollQueue(linkId, options) {
+    const clock = options.clock ?? this.clock;
+    const startedAt = clock();
+    const pollGen = await this.startPoll(linkId, startedAt);
+    const [bindResult, headResult] = await this.db.batch([
+      this.db.prepare(
+        `SELECT connection_id, link_id, bound_at, bind_cursor, operation_id
+           FROM relay_bind WHERE connection_id = ? AND link_id = ?`
+      ).bind(this.connectionId, linkId),
+      this.db.prepare(
+        `SELECT COALESCE(MAX(seq), 0) AS m FROM relay_queue
+           WHERE connection_id = ? AND link_id = ?`
+      ).bind(this.connectionId, linkId)
+    ]);
+    const bind = resultRows(bindResult)[0] ?? null;
+    const head = Number(resultRows(headResult)[0]?.m ?? 0);
+    const bindActive = Boolean(
+      bind && bind.bind_cursor !== null && bind.bound_at > 0 && startedAt - bind.bound_at < BIND_CURSOR_GRACE_MS
+    );
+    const cursor = bindActive ? Number(bind?.bind_cursor ?? 0) : options.offset === null || options.offset > head ? head : Math.max(options.offset, 0);
+    const requestedLimit = Number.isFinite(options.limit) ? options.limit : 50;
+    const cap = requestedLimit <= 0 ? 50 : Math.min(Math.floor(requestedLimit), 100);
+    const timeoutCap = Math.min(Math.max(options.timeoutSec, 0) * 1e3, POLL_TIMEOUT_CAP_MS);
+    const holdMs = Math.min(timeoutCap, options.maxHoldMs ?? POLL_HOLD_MS);
+    const deadline = startedAt + holdMs;
+    const tickMs = Math.max(1, options.pollTickMs ?? POLL_TICK_MS);
+    const sleep2 = options.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    for (; ; ) {
+      const [rowsResult, pollResult] = await this.db.batch([
+        this.db.prepare(
+          `SELECT ${QUEUE_COLUMNS2} FROM relay_queue
+             WHERE connection_id = ? AND link_id = ? AND seq > ?
+             ORDER BY seq ASC LIMIT ?`
+        ).bind(this.connectionId, linkId, cursor, cap),
+        this.db.prepare(
+          `SELECT poll_gen FROM relay_poll WHERE connection_id = ? AND link_id = ?`
+        ).bind(this.connectionId, linkId)
+      ]);
+      const currentGen = Number(
+        resultRows(pollResult)[0]?.poll_gen ?? 0
+      );
+      if (currentGen !== pollGen) {
+        return { kind: "replaced", pollGen: currentGen };
+      }
+      const rows = resultRows(rowsResult);
+      if (rows.length) {
+        const finish = [];
+        if (bindActive) {
+          finish.push(
+            this.db.prepare(
+              `UPDATE relay_bind SET bind_cursor = NULL
+                 WHERE connection_id = ? AND link_id = ? AND bind_cursor IS NOT NULL`
+            ).bind(this.connectionId, linkId)
+          );
+        }
+        const seqs = rows.map((row) => Number(row.seq)).filter((seq) => Number.isSafeInteger(seq));
+        if (seqs.length) {
+          finish.push(
+            this.db.prepare(
+              `UPDATE relay_queue SET notified = 1
+                 WHERE connection_id = ? AND link_id = ? AND notified = 0
+                   AND seq IN (${seqs.map(() => "?").join(", ")})`
+            ).bind(this.connectionId, linkId, ...seqs)
+          );
+        }
+        finish.push(
+          this.db.prepare(
+            `UPDATE relay_wake SET wake_attempts = 0
+               WHERE connection_id = ? AND link_id = ? AND wake_attempts > 0`
+          ).bind(this.connectionId, linkId)
+        );
+        await this.db.batch(finish);
+        return {
+          kind: "rows",
+          rows,
+          cursor,
+          nextOffset: Number(rows[rows.length - 1].seq),
+          pollGen,
+          bindCleared: bindActive
+        };
+      }
+      const nowMs = clock();
+      if (nowMs >= deadline) {
+        return { kind: "empty", cursor, pollGen };
+      }
+      await sleep2(Math.min(tickMs, deadline - nowMs));
+    }
+  }
+  // ---------- targets ----------
+  async putTarget(target) {
+    await this.run(
+      `INSERT INTO relay_target (${TARGET_COLUMNS})
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(connection_id) DO UPDATE SET
+         script_name = excluded.script_name,
+         relay_url = excluded.relay_url,
+         sweep_url = excluded.sweep_url,
+         provider = excluded.provider,
+         updated_at = excluded.updated_at`,
+      this.connectionId,
+      target.script_name,
+      target.relay_url,
+      target.sweep_url,
+      target.provider ?? null,
+      target.updated_at ?? this.clock()
+    );
+  }
+  async removeTarget() {
+    return changes(
+      await this.run(
+        "DELETE FROM relay_target WHERE connection_id = ?",
+        this.connectionId
+      )
+    );
+  }
+  // ---------- reset / retention ----------
+  async reset() {
+    await this.db.batch([
+      ...["relay_bind", "relay_queue", "relay_seen", "relay_placeholder", "relay_perm", "relay_wake"].map((table) => this.statement(`DELETE FROM ${table} WHERE connection_id = ?`)),
+      this.statement("UPDATE relay_poll SET poll_gen = poll_gen + 1 WHERE connection_id = ?")
+    ]);
+  }
+  async sweepRetention(nowMs = this.clock()) {
+    return {
+      queueTrimmed: await this.trimQueue(nowMs),
+      seenTrimmed: await this.trimSeen(nowMs),
+      bindsExpired: await this.expirePendingLinks(nowMs),
+      placeholdersExpired: await this.deleteExpiredPlaceholders(nowMs, PLACEHOLDER_TTL_MS, 10),
+      permsExpired: await this.deleteExpiredPermissions(nowMs, 10),
+      ratesTrimmed: await this.trimRates(nowMs),
+      locksTrimmed: await this.pruneLocks(nowMs)
+    };
+  }
+  async cleanup() {
+    const statements = CLEANUP_STATEMENTS.map(
+      (sql) => this.db.prepare(sql).bind(this.connectionId)
+    );
+    await this.db.batch(statements);
+  }
+};
+
+// ../shared/src/provider-store.ts
+var CURRENT_POLL = `SELECT 1 FROM relay_poll p JOIN relay_link l USING (connection_id, link_id)
+  WHERE p.connection_id = ?1 AND p.link_id = ?2 AND p.poll_gen = ?3 AND l.bearer_hash = ?4`;
+var CURRENT_SWEEP = `EXISTS (SELECT 1 FROM relay_lock
+  WHERE connection_id = ?1 AND lock_key = 'sweep' AND owner = ?2 AND expires_at > ?3)`;
+function wait(ms, signal) {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", done);
+      resolve();
+    };
+    const timer = setTimeout(done, ms);
+    signal.addEventListener("abort", done, { once: true });
+  });
+}
+var ProviderStore = class extends RelayStore {
+  async initializeLink(linkId, hash) {
+    return changes(await this.statement(
+      `INSERT INTO relay_link (connection_id, link_id, bearer_hash, updated_at)
+       SELECT ?1, ?2, ?3, ?4 FROM relay_target WHERE connection_id = ?1
+       AND NOT EXISTS (SELECT 1 FROM relay_meta WHERE connection_id = ?1 AND key = 'links_version' AND value <> '0')
+       AND NOT EXISTS (SELECT 1 FROM relay_link WHERE connection_id = ?1)
+       ON CONFLICT DO NOTHING`,
+      linkId,
+      hash,
+      this.clock()
+    ).run()) > 0;
+  }
+  async findFeed(hash, primary) {
+    return firstRow(await this.statement(
+      `SELECT * FROM relay_link WHERE connection_id = ? AND bearer_hash = ?
+       ORDER BY link_id = ? DESC, link_id LIMIT 1`,
+      hash,
+      primary
+    ).all());
+  }
+  async syncLinks(version, links) {
+    const rows = JSON.stringify(links);
+    const versionGuard = `EXISTS (SELECT 1 FROM relay_target WHERE connection_id = ?1)
+      AND NOT EXISTS (SELECT 1 FROM relay_meta WHERE connection_id = ?1
+        AND key = 'links_version' AND CAST(value AS INTEGER) > ?2)`;
+    const sameBind = (incoming, current) => `${incoming}.bind_pending = 1 AND ${incoming}.chat_jid IS NULL
+       AND (${incoming}.bind_expires_at IS ${current}.bind_expires_at
+         OR COALESCE(${incoming}.bind_expires_at <= ${current}.bind_expires_at, 0)
+         OR ${current}.chat_jid IS NOT NULL)`;
+    const chat = `CASE WHEN ${sameBind("excluded", "relay_link")}
+      THEN relay_link.chat_jid ELSE excluded.chat_jid END`;
+    const pending = `CASE WHEN ${sameBind("excluded", "relay_link")}
+      THEN relay_link.bind_pending ELSE excluded.bind_pending END`;
+    const owner = `CASE WHEN ${sameBind("excluded", "relay_link")}
+      THEN relay_link.owner_user_id ELSE excluded.owner_user_id END`;
+    const expires = `CASE WHEN ${sameBind("excluded", "relay_link")}
+      THEN relay_link.bind_expires_at ELSE excluded.bind_expires_at END`;
+    const changedLinks = (filter) => `SELECT l.link_id FROM relay_link l
+      LEFT JOIN (
+        SELECT value ->> 'link_id' AS link_id, value ->> 'chat_jid' AS chat_jid,
+          value ->> 'bind_pending' AS bind_pending, value ->> 'bind_expires_at' AS bind_expires_at,
+          value ->> 'bearer_hash' AS bearer_hash, value ->> 'feed_id' AS feed_id
+        FROM json_each(?3)
+      ) incoming USING (link_id)
+      WHERE l.connection_id = ?1 AND (incoming.link_id IS NULL OR (${filter}))`;
+    const changedChat = `NOT (${sameBind("incoming", "l")}) AND incoming.chat_jid IS NOT l.chat_jid`;
+    const statements = [
+      this.statement(
+        `UPDATE relay_poll SET poll_gen = poll_gen + 1 WHERE connection_id = ?1 AND ${versionGuard}
+         AND link_id IN (${changedLinks(`${changedChat} OR incoming.bearer_hash IS NOT l.bearer_hash
+           OR incoming.feed_id IS NOT l.feed_id`)})`,
+        version,
+        rows
+      ),
+      this.statement(
+        `DELETE FROM relay_bind WHERE connection_id = ?1 AND ${versionGuard}
+         AND link_id IN (${changedLinks(changedChat)})`,
+        version,
+        rows
+      ),
+      this.statement(
+        `INSERT INTO relay_link (connection_id, link_id, feed_id, bearer_hash, chat_jid, workspace_id,
+           auto_wake, bind_pending, bind_expires_at, owner_user_id, updated_at)
+         SELECT ?1, value ->> 'link_id', value ->> 'feed_id', value ->> 'bearer_hash', value ->> 'chat_jid',
+           value ->> 'workspace_id', value ->> 'auto_wake', value ->> 'bind_pending',
+           value ->> 'bind_expires_at', value ->> 'owner_user_id', ?4
+         FROM json_each(?3) WHERE ${versionGuard}
+         ON CONFLICT (connection_id, link_id) DO UPDATE SET
+           feed_id = excluded.feed_id, bearer_hash = excluded.bearer_hash, chat_jid = ${chat},
+           workspace_id = excluded.workspace_id, auto_wake = excluded.auto_wake,
+           bind_pending = ${pending}, bind_expires_at = ${expires},
+           owner_user_id = ${owner}, updated_at = excluded.updated_at
+         WHERE relay_link.feed_id IS NOT excluded.feed_id OR relay_link.bearer_hash IS NOT excluded.bearer_hash
+           OR relay_link.chat_jid IS NOT (${chat}) OR relay_link.workspace_id IS NOT excluded.workspace_id
+           OR relay_link.auto_wake IS NOT excluded.auto_wake OR relay_link.bind_pending IS NOT (${pending})
+           OR relay_link.bind_expires_at IS NOT (${expires}) OR relay_link.owner_user_id IS NOT (${owner})`,
+        version,
+        rows,
+        this.clock()
+      ),
+      this.statement(
+        `DELETE FROM relay_link WHERE connection_id = ?1 AND ${versionGuard}
+         AND link_id NOT IN (SELECT value ->> 'link_id' FROM json_each(?3))`,
+        version,
+        rows
+      ),
+      this.statement(
+        `INSERT INTO relay_meta (connection_id, key, value)
+         SELECT ?1, 'links_version', CAST(?2 AS TEXT) WHERE ${versionGuard}
+         ON CONFLICT (connection_id, key) DO UPDATE SET value = excluded.value
+         WHERE relay_meta.value IS NOT excluded.value`,
+        version
+      ),
+      this.statement(
+        `SELECT COALESCE(CAST(m.value AS INTEGER), 0) AS version FROM relay_target t
+         LEFT JOIN relay_meta m ON m.connection_id = t.connection_id AND m.key = 'links_version'
+         WHERE t.connection_id = ?`
+      )
+    ];
+    const result = firstRow((await this.db.batch(statements)).at(-1));
+    if (!result) throw new Error("Relay target is missing");
+    return result.version;
+  }
+  async captureChat(chat, now = this.clock(), ownerUserId = null, keepPending = false) {
+    const [captured] = await this.db.batch([
+      this.statement(
+        `UPDATE relay_link SET chat_jid = ?2, bind_pending = ?5, updated_at = ?3, owner_user_id = ?4
+         WHERE connection_id = ?1 AND link_id = (
+           SELECT link_id FROM relay_link WHERE connection_id = ?1 AND bind_pending = 1
+             AND chat_jid IS NULL AND bind_expires_at > ?3 ORDER BY link_id LIMIT 1
+         ) AND NOT EXISTS (SELECT 1 FROM relay_link WHERE connection_id = ?1 AND chat_jid = ?2)
+         RETURNING *`,
+        chat,
+        now,
+        ownerUserId,
+        keepPending ? 1 : 0
+      ),
+      this.statement(
+        `INSERT INTO relay_bind (connection_id, link_id, bound_at, bind_cursor)
+         SELECT ?1, l.link_id, ?3, COALESCE((SELECT MAX(seq) FROM relay_queue q
+           WHERE q.connection_id = ?1 AND q.link_id = l.link_id AND q.chat_jid = ?2), 0)
+         FROM relay_link l WHERE l.connection_id = ?1 AND l.chat_jid = ?2 AND changes() > 0
+         ON CONFLICT (connection_id, link_id) DO UPDATE SET bound_at = excluded.bound_at,
+           bind_cursor = excluded.bind_cursor, operation_id = NULL`,
+        chat,
+        now
+      ),
+      this.statement(
+        `UPDATE relay_poll SET poll_gen = poll_gen + 1 WHERE connection_id = ?1 AND changes() > 0
+         AND link_id = (SELECT link_id FROM relay_link WHERE connection_id = ?1 AND chat_jid = ?2)`,
+        chat
+      )
+    ]);
+    return firstRow(captured);
+  }
+  async bind(linkId, operationId, now = this.clock()) {
+    const [bound] = await this.db.batch([
+      this.statement(
+        `INSERT INTO relay_bind (connection_id, link_id, bound_at, bind_cursor, operation_id)
+         SELECT ?1, ?2, ?3, COALESCE((SELECT MAX(seq) FROM relay_queue q
+           WHERE q.connection_id = ?1 AND q.link_id = ?2 AND q.chat_jid = l.chat_jid), 0), ?4
+         FROM relay_link l WHERE l.connection_id = ?1 AND l.link_id = ?2
+         ON CONFLICT (connection_id, link_id) DO UPDATE SET bound_at = excluded.bound_at,
+           bind_cursor = excluded.bind_cursor, operation_id = excluded.operation_id
+         WHERE ?4 IS NULL OR relay_bind.operation_id IS NOT ?4
+         RETURNING *`,
+        linkId,
+        now,
+        operationId
+      ),
+      this.statement("UPDATE relay_poll SET poll_gen = poll_gen + 1 WHERE connection_id = ? AND link_id = ? AND changes() > 0", linkId)
+    ]);
+    return firstRow(bound);
+  }
+  botIdentity() {
+    return this.getIdentity("bot");
+  }
+  saveBot(bot, tokenHash) {
+    return this.putIdentity("bot", { ...bot, tokenHash });
+  }
+  async accept(eventKey, link, cap, row, team) {
+    const chat = link.chat_jid;
+    if (chat === null) return { duplicate: false, limited: null, queued: 0 };
+    const now = this.clock();
+    const statements = [
+      this.statement(
+        `INSERT OR IGNORE INTO relay_seen (connection_id, seen_key, seen_at)
+         SELECT ?1, ?2, ?3 WHERE EXISTS (
+           SELECT 1 FROM relay_link WHERE connection_id = ?1 AND link_id = ?4 AND chat_jid = ?5
+         ) RETURNING seen_key`,
+        eventKey,
+        now,
+        link.link_id,
+        chat
+      ),
+      this.rateStatement(`chat:${chat}`, now, cap)
+    ];
+    if (team) statements.push(this.rateStatement(`team:${team.key}`, now, team.cap));
+    if (row) statements.push(this.enqueueStatement({ ...row, linkId: link.link_id, chatJid: chat }, true));
+    const results = await this.db.batch(statements);
+    const duplicate = !resultRows(results[0]).length;
+    const limited = duplicate ? null : !resultRows(results[1]).length ? "chat" : team && !resultRows(results[2]).length ? "team" : null;
+    return { duplicate, limited, queued: row ? resultRows(results.at(-1)).length : 0 };
+  }
+  async permission(key, linkId) {
+    const entry = await this.getPermission(key);
+    return entry && (linkId === void 0 || entry.link_id === linkId) ? entry : null;
+  }
+  async expiredPermissions(now, limit) {
+    return resultRows(await this.statement(
+      `SELECT * FROM relay_perm WHERE connection_id = ? AND expires_at <= ?
+       ORDER BY expires_at, perm_key LIMIT ?`,
+      now,
+      limit
+    ).all());
+  }
+  async resolvePermission(entry, rowId, reaction, expired, sender = null, contextId = entry.wamid) {
+    if (entry.connection_id !== this.connectionId) return { claimed: false, queued: false };
+    const now = this.clock();
+    const match = `connection_id = ?1 AND link_id = ?2 AND perm_key = ?3 AND chat_jid = ?4
+      AND expires_at ${expired ? "<=" : ">"} ?5 AND wamid IS ?6 AND message_id IS ?7 AND created_at = ?8`;
+    const args = [entry.link_id, entry.perm_key, entry.chat_jid, now, entry.wamid, entry.message_id, entry.created_at];
+    const [queued, claimed] = await this.db.batch([
+      this.statement(
+        `INSERT OR IGNORE INTO relay_queue (connection_id, link_id, account, wa_message_id, chat_jid,
+           text, message_ts, context_id, sender_id, thread_ts)
+         SELECT p.connection_id, p.link_id, COALESCE(i.value_json ->> 'id', i.value_json ->> 'botId', ''),
+           ?9, p.chat_jid, ?10, ?11, ?12, ?13, p.thread_ts
+         FROM (SELECT * FROM relay_perm WHERE ${match}) p
+         JOIN relay_link l ON l.connection_id = p.connection_id AND l.link_id = p.link_id AND l.chat_jid = p.chat_jid
+         LEFT JOIN relay_identity i ON i.connection_id = p.connection_id AND i.identity_key = 'bot'
+         RETURNING seq`,
+        ...args,
+        rowId,
+        reaction,
+        Math.floor(now / 1e3),
+        contextId,
+        sender
+      ),
+      this.statement(`DELETE FROM relay_perm WHERE ${match} RETURNING perm_key`, ...args)
+    ]);
+    return { claimed: resultRows(claimed).length > 0, queued: resultRows(queued).length > 0 };
+  }
+  async setProgress(linkId, owner, chat, messageId, frame, now = this.clock()) {
+    return changes(await this.statement(
+      `INSERT INTO relay_placeholder (connection_id, link_id, prompt_ts, chat_jid, message_id,
+         created_at, last_seen_at, last_edit_at, last_text, closed_at)
+       SELECT ?1, ?2, '', ?4, ?5, ?7, ?7, ?7, ?6, CASE WHEN ?5 IS NULL THEN ?7 END
+       WHERE EXISTS (SELECT 1 FROM relay_lock
+         WHERE connection_id = ?1 AND lock_key = ?8 AND owner = ?3 AND expires_at > ?7)
+       ON CONFLICT (connection_id, link_id, prompt_ts) DO UPDATE SET chat_jid = excluded.chat_jid,
+         message_id = excluded.message_id, last_seen_at = excluded.last_seen_at, last_edit_at = excluded.last_edit_at,
+         last_text = excluded.last_text, closed_at = excluded.closed_at`,
+      linkId,
+      owner,
+      chat,
+      messageId,
+      frame,
+      now,
+      `progress:${linkId}`
+    ).run()) > 0;
+  }
+  async expiredProgress(now, limit, ttl = PLACEHOLDER_TTL_MS) {
+    return resultRows(await this.statement(
+      `SELECT * FROM relay_placeholder WHERE connection_id = ? AND last_seen_at <= ? AND message_id IS NOT NULL
+       ORDER BY last_seen_at, link_id, prompt_ts LIMIT ?`,
+      now - ttl,
+      limit
+    ).all());
+  }
+  async prune(now = this.clock()) {
+    const trimmed = await this.trimQueue(now);
+    await this.trimSeen(now);
+    await this.trimRates(now);
+    await this.pruneLocks(now);
+    return trimmed;
+  }
+  async maintenance(owner, now = this.clock()) {
+    const [binds, , , pending] = await this.db.batch([
+      this.statement(
+        `UPDATE relay_link SET bind_pending = 0, updated_at = ?3 WHERE connection_id = ?1
+         AND bind_pending = 1 AND chat_jid IS NULL AND bind_expires_at <= ?3 AND ${CURRENT_SWEEP}`,
+        owner,
+        now
+      ),
+      this.statement(
+        `DELETE FROM relay_placeholder WHERE connection_id = ?1 AND message_id IS NULL AND closed_at <= ?4
+         AND ${CURRENT_SWEEP}`,
+        owner,
+        now,
+        now - PLACEHOLDER_QUIET_MS
+      ),
+      this.statement(
+        `UPDATE relay_queue SET notified = 0 WHERE connection_id = ?1 AND notified IN (0, 2)
+         AND notified = 2 AND ${CURRENT_SWEEP}`,
+        owner,
+        now
+      ),
+      this.statement(
+        `SELECT link_id, chat_jid, auto_wake, attempts FROM (
+           SELECT l.link_id, l.chat_jid, l.auto_wake, COALESCE(w.wake_attempts, 0) AS attempts, q.message_ts
+           FROM relay_queue q JOIN relay_link l USING (connection_id, link_id)
+           LEFT JOIN relay_wake w USING (connection_id, link_id)
+           WHERE q.connection_id = ?1 AND q.chat_jid = l.chat_jid AND q.notified IN (0, 2)
+             AND q.notified = 0 AND q.message_ts < ?4
+             AND (l.auto_wake = 0 OR w.last_wake_at IS NULL OR w.last_wake_at <= ?5) AND ${CURRENT_SWEEP}
+           ORDER BY q.message_ts LIMIT 100
+         ) GROUP BY link_id ORDER BY MIN(message_ts), link_id LIMIT 3`,
+        owner,
+        now,
+        Math.floor(now / 1e3) - STALE_QUEUE_SEC,
+        now - WAKE_THROTTLE_MS
+      )
+    ]);
+    return { bindsExpired: changes(binds), pending: resultRows(pending) };
+  }
+  async attemptRetry(linkId, chat, now = this.clock()) {
+    const result = firstRow(await this.statement(
+      `INSERT INTO relay_wake (connection_id, link_id, last_wake_at, wake_attempts, updated_at)
+       SELECT ?1, ?2, ?5, 1, ?5 FROM relay_link l
+       WHERE l.connection_id = ?1 AND l.link_id = ?2 AND l.chat_jid = ?3 AND l.auto_wake = 1
+       AND EXISTS (SELECT 1 FROM relay_queue WHERE connection_id = ?1 AND link_id = ?2
+         AND chat_jid = ?3 AND notified = 0 AND message_ts < ?4)
+       ON CONFLICT (connection_id, link_id) DO UPDATE SET last_wake_at = excluded.last_wake_at,
+         wake_attempts = relay_wake.wake_attempts + 1, updated_at = excluded.updated_at
+       WHERE relay_wake.wake_attempts < ?7 AND relay_wake.last_wake_at <= ?6 RETURNING wake_attempts`,
+      linkId,
+      chat,
+      Math.floor(now / 1e3) - STALE_QUEUE_SEC,
+      now,
+      now - WAKE_THROTTLE_MS,
+      WAKE_MAX_ATTEMPTS
+    ).all());
+    return result?.wake_attempts ?? null;
+  }
+  async claimNotice(linkId, chat, owner, now = this.clock()) {
+    const rows = await this.statement(
+      `UPDATE relay_queue SET notified = 2 WHERE connection_id = ?1 AND link_id = ?4 AND ${CURRENT_SWEEP}
+       AND seq IN (SELECT q.seq FROM relay_queue q JOIN relay_link l USING (connection_id, link_id)
+         WHERE q.connection_id = ?1 AND q.link_id = ?4 AND q.chat_jid = ?5 AND l.chat_jid = ?5
+           AND q.notified = 0 AND q.message_ts < ?6 ORDER BY q.seq LIMIT 50)
+       RETURNING seq`,
+      owner,
+      now,
+      linkId,
+      chat,
+      Math.floor(now / 1e3) - STALE_QUEUE_SEC
+    ).all();
+    return resultRows(rows).map(({ seq }) => seq);
+  }
+  async finishNotice(linkId, seqs, sent, owner) {
+    if (!seqs.length) return;
+    await this.db.batch([
+      this.statement(
+        `UPDATE relay_queue SET notified = ?6 WHERE connection_id = ?1 AND link_id = ?4 AND notified = 2
+         AND ${CURRENT_SWEEP} AND seq IN (SELECT value FROM json_each(?5))`,
+        owner,
+        this.clock(),
+        linkId,
+        JSON.stringify(seqs),
+        sent ? 1 : 0
+      ),
+      this.statement(
+        `UPDATE relay_wake SET wake_attempts = 0 WHERE connection_id = ?1 AND link_id = ?2
+         AND wake_attempts > 0 AND ?3 = 1 AND changes() > 0
+         AND NOT EXISTS (SELECT 1 FROM relay_queue q JOIN relay_link l USING (connection_id, link_id)
+           WHERE q.connection_id = ?1 AND q.link_id = ?2 AND q.chat_jid = l.chat_jid AND q.notified <> 1)`,
+        linkId,
+        sent ? 1 : 0
+      )
+    ]);
+  }
+  async byMessageId(id, linkId) {
+    return firstRow(await this.statement(
+      `SELECT q.* FROM relay_queue q JOIN relay_link l USING (connection_id, link_id)
+       WHERE q.connection_id = ? AND q.link_id = ? AND q.wa_message_id = ? AND q.chat_jid = l.chat_jid
+       ORDER BY q.seq DESC LIMIT 1`,
+      linkId,
+      id
+    ).all());
+  }
+  async beginFeedPoll(hash, primary, now = this.clock()) {
+    return firstRow(await this.statement(
+      `INSERT INTO relay_poll (connection_id, link_id, poll_gen, last_poll_at)
+       SELECT ?1, link_id, 1, ?4 FROM (
+         SELECT link_id FROM relay_link WHERE connection_id = ?1 AND bearer_hash = ?2
+         ORDER BY link_id = ?3 DESC, link_id LIMIT 1
+       ) WHERE 1
+       ON CONFLICT (connection_id, link_id) DO UPDATE SET poll_gen = relay_poll.poll_gen + 1, last_poll_at = ?4
+       RETURNING link_id, poll_gen,
+         (SELECT bind_cursor FROM relay_bind b WHERE b.connection_id = ?1
+           AND b.link_id = relay_poll.link_id AND b.bound_at > ?5) AS bind_cursor,
+         COALESCE((SELECT MAX(q.seq) FROM relay_queue q JOIN relay_link l USING (connection_id, link_id)
+           WHERE q.connection_id = ?1 AND q.link_id = relay_poll.link_id AND q.chat_jid = l.chat_jid), 0) AS head`,
+      hash,
+      primary,
+      now,
+      now - BIND_CURSOR_GRACE_MS
+    ).all());
+  }
+  async finishFeedPoll(linkId, generation, hash, bindCursor, seqs) {
+    const args = [linkId, generation, hash];
+    const current = this.statement(CURRENT_POLL, ...args);
+    if (!seqs.length) return Boolean(firstRow(await current.all()));
+    const [confirmed] = await this.db.batch([
+      current,
+      this.statement(
+        `UPDATE relay_queue SET notified = 1 WHERE connection_id = ?1 AND link_id = ?2 AND notified <> 1
+         AND EXISTS (${CURRENT_POLL}) AND seq IN (SELECT value FROM json_each(?5))
+         AND chat_jid = (SELECT chat_jid FROM relay_link WHERE connection_id = ?1 AND link_id = ?2)`,
+        ...args,
+        JSON.stringify(seqs)
+      ),
+      this.statement(
+        `UPDATE relay_bind SET bind_cursor = NULL WHERE connection_id = ?1 AND link_id = ?2
+         AND bind_cursor = ?5 AND EXISTS (${CURRENT_POLL})`,
+        ...args,
+        bindCursor
+      ),
+      this.statement(
+        `UPDATE relay_wake SET wake_attempts = 0 WHERE connection_id = ?1 AND link_id = ?2
+         AND wake_attempts > 0 AND EXISTS (${CURRENT_POLL})`,
+        ...args
+      )
+    ]);
+    return resultRows(confirmed).length > 0;
+  }
+  async readFeed(hash, primary, limit, timeout, offset, signal) {
+    if (signal.aborted) return { kind: "aborted" };
+    const poll = await this.beginFeedPoll(hash, primary);
+    if (!poll) return { kind: "unauthorized" };
+    const cursor = poll.bind_cursor ?? (offset === null || offset > poll.head ? poll.head : Math.max(0, offset));
+    const cap = Number.isFinite(limit) && limit >= 1 ? Math.min(100, Math.floor(limit)) : 50;
+    const deadline = this.clock() + Math.min(Math.max(timeout || 0, 0) * 1e3, POLL_HOLD_MS);
+    const tick = this.statement(
+      `SELECT q.* FROM relay_poll p JOIN relay_link l USING (connection_id, link_id)
+       LEFT JOIN relay_queue q ON q.connection_id = l.connection_id AND q.link_id = l.link_id
+         AND q.chat_jid = l.chat_jid AND q.seq > ?5
+       WHERE p.connection_id = ?1 AND p.link_id = ?2 AND p.poll_gen = ?3 AND l.bearer_hash = ?4
+       ORDER BY q.seq LIMIT ?6`,
+      poll.link_id,
+      poll.poll_gen,
+      hash,
+      cursor,
+      cap
+    );
+    while (!signal.aborted) {
+      const rows = resultRows(await tick.all());
+      if (signal.aborted) break;
+      if (!rows.length) return { kind: "replaced" };
+      const messages = rows.filter((row) => row.seq !== null);
+      if (messages.length) {
+        const delivered = await this.finishFeedPoll(poll.link_id, poll.poll_gen, hash, poll.bind_cursor, messages.map(({ seq }) => seq));
+        if (!delivered) return { kind: "replaced" };
+        return { kind: "ok", rows: messages, nextOffset: messages[messages.length - 1].seq };
+      }
+      const remaining = deadline - this.clock();
+      if (remaining <= 0) return { kind: "ok", rows: [], nextOffset: cursor };
+      await wait(Math.min(remaining, POLL_TICK_MS), signal);
+    }
+    return { kind: "aborted" };
+  }
+};
+
+// ../shared/src/auth.ts
+function secretEquals(a, b) {
+  if (!a || !b || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+function authorizeSweep(req, env) {
+  const secret = env.SWEEP_SECRET?.trim();
+  if (!secret) return false;
+  const header = req.headers.get("authorization");
+  if (!header?.startsWith("Bearer ")) return false;
+  return secretEquals(header.slice("Bearer ".length).trim(), secret);
+}
+async function sha256Hex(value) {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
+  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+function randomHex(bytes) {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// src/inbound-queue.ts
 function parseSlackCommand(text) {
   const trimmed = text.trim();
   if (!trimmed.startsWith("!") || trimmed.startsWith("! ")) return null;
@@ -35,18 +1843,15 @@ function parseSlackCommand(text) {
   if (lower === "!workspaces") return { action: "passthrough", text: "/workspaces" };
   return { action: "unknown", text: trimmed };
 }
-__name(parseSlackCommand, "parseSlackCommand");
 
-// ../../../workspaces/.opencode-persistent/opencode/worktree/d8a9ba/do-free-relays/relay/slack/src/slack.ts
+// src/slack.ts
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-__name(sleep, "sleep");
 var TEXT_LIMIT = 39e3;
 function truncateSlackText(text) {
   return text.length <= TEXT_LIMIT ? text : text.slice(0, TEXT_LIMIT - 3) + "...";
 }
-__name(truncateSlackText, "truncateSlackText");
 async function callSlack(token, method, body, maxRetries = 2) {
   for (let attempt = 0; ; attempt++) {
     let res;
@@ -57,8 +1862,7 @@ async function callSlack(token, method, body, maxRetries = 2) {
           authorization: `Bearer ${token}`,
           "content-type": "application/json; charset=utf-8"
         },
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(maxRetries === 0 ? 3500 : 1e4)
+        body: JSON.stringify(body)
       });
     } catch {
       if (attempt >= maxRetries) return { ok: false, status: 0, error: "network_error" };
@@ -81,7 +1885,6 @@ async function callSlack(token, method, body, maxRetries = 2) {
     };
   }
 }
-__name(callSlack, "callSlack");
 async function authTest(token) {
   const r = await callSlack(token, "auth.test", {});
   if (!r.ok) return null;
@@ -97,7 +1900,6 @@ async function authTest(token) {
     teamUrl: typeof d.url === "string" ? d.url : ""
   };
 }
-__name(authTest, "authTest");
 async function postMessage(token, channel, text, options = {}) {
   const body = {
     channel,
@@ -105,9 +1907,8 @@ async function postMessage(token, channel, text, options = {}) {
   };
   if (options.threadTs) body.thread_ts = options.threadTs;
   if (options.blocks?.length) body.blocks = options.blocks;
-  return callSlack(token, "chat.postMessage", body, options.maxRetries);
+  return callSlack(token, "chat.postMessage", body);
 }
-__name(postMessage, "postMessage");
 async function updateMessage(token, channel, ts, text, options = {}) {
   const body = {
     channel,
@@ -115,780 +1916,42 @@ async function updateMessage(token, channel, ts, text, options = {}) {
     text: truncateSlackText(text)
   };
   if (options.blocks?.length) body.blocks = options.blocks;
-  return callSlack(token, "chat.update", body, options.maxRetries);
+  return callSlack(token, "chat.update", body);
 }
-__name(updateMessage, "updateMessage");
-async function deleteMessage(token, channel, ts, maxRetries) {
-  return callSlack(token, "chat.delete", { channel, ts }, maxRetries);
+async function deleteMessage(token, channel, ts) {
+  return callSlack(token, "chat.delete", { channel, ts });
 }
-__name(deleteMessage, "deleteMessage");
 
-// ../../../workspaces/.opencode-persistent/opencode/worktree/d8a9ba/do-free-relays/relay/slack/src/render.ts
-var escapeSlack = /* @__PURE__ */ __name((s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"), "escapeSlack");
+// src/render.ts
+var escapeSlack = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 function waToSlackMrkdwn(md) {
   return escapeSlack(md).replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, "<$2|$1>").replace(/^#{1,6}\s+(.+)$/gm, "*$1*").replace(/^&gt;\s?/gm, "> ");
 }
-__name(waToSlackMrkdwn, "waToSlackMrkdwn");
 function withAgentMark(text) {
   if (text.includes("\u2728")) return text;
   const first = [...text][0] ?? "";
   if (first !== "`" && /[\u{2190}-\u{2BFF}\u{1F000}-\u{1FAFF}]/u.test(first)) return text;
   return text.startsWith("`") ? "`\u2728 " + text.slice(1) : "\u2728 " + text;
 }
-__name(withAgentMark, "withAgentMark");
 
-// ../../../workspaces/.opencode-persistent/opencode/worktree/d8a9ba/do-free-relays/relay/shared/store.ts
-var QUEUE_TTL_SECONDS = 7 * 24 * 3600;
-var SEEN_TTL_MS = 24 * 36e5;
-var POLL_HOLD_MS = 15e3;
-var POLL_TICK_MS = 2e3;
-var BIND_CURSOR_GRACE_MS = 5 * 6e4;
-var RelayStore = class {
-  static {
-    __name(this, "RelayStore");
-  }
-  db;
-  connectionId;
-  constructor(db, connectionId) {
-    this.db = db;
-    this.connectionId = connectionId;
-  }
-  statement(sql, ...values) {
-    return this.db.prepare(sql).bind(this.connectionId, ...values);
-  }
-  links() {
-    return this.statement("SELECT * FROM relay_link WHERE connection_id = ? ORDER BY link_id").all();
-  }
-  enqueueStatement(row, afterClaim = false) {
-    return this.statement(
-      `INSERT INTO relay_queue
-        (connection_id, link_id, account, wa_message_id, chat_jid, sender_id, thread_ts, text,
-         message_ts, context_id, media_mime, media_name, media_voice, media_meta)
-       SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${afterClaim ? `changes() > 0 AND EXISTS (SELECT 1 FROM relay_link
-            WHERE connection_id = ?1 AND link_id = ?2 AND chat_jid = ?5)` : "1"}
-       ON CONFLICT (connection_id, link_id, wa_message_id, chat_jid) DO NOTHING RETURNING seq`,
-      row.link_id,
-      row.account,
-      row.wa_message_id,
-      row.chat_jid,
-      row.sender_id,
-      row.thread_ts,
-      row.text,
-      row.message_ts,
-      row.context_id,
-      row.media_mime,
-      row.media_name,
-      row.media_voice,
-      row.media_meta
-    );
-  }
-  enqueue(row) {
-    return this.enqueueStatement(row).first("seq");
-  }
-  after(linkId, offset, limit) {
-    return this.statement(
-      `SELECT q.* FROM relay_queue q JOIN relay_link l
-       ON l.connection_id = q.connection_id AND l.link_id = q.link_id AND l.chat_jid = q.chat_jid
-       WHERE q.connection_id = ? AND q.link_id = ? AND q.seq > ? ORDER BY q.seq LIMIT ?`,
-      linkId,
-      offset,
-      limit
-    ).all();
-  }
-  markNotified(linkId, seqs) {
-    if (!seqs.length) return;
-    return this.statement(
-      `UPDATE relay_queue SET notified = 1 WHERE connection_id = ? AND link_id = ? AND notified = 0
-       AND seq IN (SELECT value FROM json_each(?))`,
-      linkId,
-      JSON.stringify(seqs)
-    ).run();
-  }
-  seenStatement(eventKey, now) {
-    return this.statement(
-      `INSERT INTO relay_seen (connection_id, event_key, expires_at) VALUES (?, ?, ?)
-       ON CONFLICT (connection_id, event_key) DO UPDATE SET expires_at = excluded.expires_at
-       WHERE relay_seen.expires_at <= ? RETURNING 1 AS claimed`,
-      eventKey,
-      now + SEEN_TTL_MS,
-      now
-    );
-  }
-  async markSeen(eventKey, now) {
-    const inserted = await this.seenStatement(eventKey, now).first("claimed");
-    return inserted === 1;
-  }
-  startPoll(linkId, now) {
-    return this.statement(
-      `UPDATE relay_link SET poll_gen = poll_gen + 1, last_poll_at = ?2
-       WHERE connection_id = ?1 AND link_id = ?3 RETURNING poll_gen, bound_at, bind_cursor`,
-      now,
-      linkId
-    ).first();
-  }
-  beginFeedPoll(bearerHash, primary, now) {
-    return this.statement(
-      `UPDATE relay_link SET poll_gen = poll_gen + 1, last_poll_at = ?2
-       WHERE connection_id = ?1 AND link_id = (
-         SELECT link_id FROM relay_link WHERE connection_id = ?1 AND bearer_hash = ?3
-         ORDER BY link_id = ?4 DESC, link_id LIMIT 1
-       )
-       RETURNING link_id, poll_gen,
-         CASE WHEN bound_at > ?5 THEN bind_cursor END AS bind_cursor,
-         COALESCE((SELECT max(q.seq) FROM relay_queue q
-           WHERE q.connection_id = ?1 AND q.link_id = relay_link.link_id), 0) AS head`,
-      now,
-      bearerHash,
-      primary,
-      now - BIND_CURSOR_GRACE_MS
-    ).first();
-  }
-  poll(linkId, offset, limit, bearerHash) {
-    return this.statement(
-      `SELECT q.*, l.poll_gen FROM relay_link l
-       LEFT JOIN relay_queue q ON q.connection_id = l.connection_id AND q.link_id = l.link_id
-         AND q.seq > ?2 AND q.chat_jid = l.chat_jid
-       WHERE l.connection_id = ?1 AND l.link_id = ?3
-         AND (?5 IS NULL OR l.bearer_hash = ?5) ORDER BY q.seq LIMIT ?4`,
-      offset,
-      linkId,
-      limit,
-      bearerHash ?? null
-    );
-  }
-  async finishFeedPoll(linkId, generation, bearerHash, bindCursor, seqs) {
-    const current = "connection_id = ?1 AND link_id = ?2 AND poll_gen = ?3 AND bearer_hash = ?4";
-    const stillCurrent = `EXISTS (SELECT 1 FROM relay_link WHERE ${current})`;
-    const results = await this.db.batch([
-      this.statement(
-        `UPDATE relay_queue SET notified = 1 WHERE connection_id = ?1 AND link_id = ?2 AND notified <> 1
-         AND seq IN (SELECT value FROM json_each(?5)) AND ${stillCurrent}`,
-        linkId,
-        generation,
-        bearerHash,
-        JSON.stringify(seqs)
-      ),
-      this.statement(
-        `UPDATE relay_link SET bind_cursor = NULL WHERE ${current} AND bind_cursor = ?5`,
-        linkId,
-        generation,
-        bearerHash,
-        bindCursor
-      ),
-      this.statement(
-        `UPDATE relay_wake SET attempts = 0 WHERE connection_id = ?1 AND link_id = ?2
-         AND attempts > 0 AND ${stillCurrent}`,
-        linkId,
-        generation,
-        bearerHash
-      ),
-      this.statement(`SELECT 1 FROM relay_link WHERE ${current}`, linkId, generation, bearerHash)
-    ]);
-    return results[3].results.length > 0;
-  }
-  placeholder(linkId, promptId) {
-    return this.statement(
-      "SELECT * FROM relay_placeholder WHERE connection_id = ? AND link_id = ? AND prompt_id = ?",
-      linkId,
-      promptId
-    ).first();
-  }
-  claimPermission(linkId, key, chat, now) {
-    return this.statement(
-      `DELETE FROM relay_perm WHERE connection_id = ? AND link_id = ? AND permission_key = ?
-       AND chat_jid = ? AND expires_at > ? RETURNING *`,
-      linkId,
-      key,
-      chat,
-      now
-    ).first();
-  }
-  claimExpiredPermission(linkId, key, now) {
-    return this.statement(
-      `DELETE FROM relay_perm WHERE connection_id = ? AND link_id = ? AND permission_key = ?
-       AND expires_at <= ? RETURNING *`,
-      linkId,
-      key,
-      now
-    ).first();
-  }
-  rateStatement(key, cap, now, afterClaim = false) {
-    const window = Math.floor(now / 6e4) * 6e4;
-    return this.statement(
-      `INSERT INTO relay_rate (connection_id, rate_key, window_start, count)
-       SELECT ?, ?, ?, 1 WHERE ${afterClaim ? "changes() > 0" : "1"}
-       ON CONFLICT (connection_id, rate_key) DO UPDATE SET
-       count = CASE WHEN relay_rate.window_start < excluded.window_start THEN 1 ELSE relay_rate.count + 1 END,
-       window_start = excluded.window_start
-       WHERE relay_rate.window_start < excluded.window_start
-         OR (relay_rate.window_start = excluded.window_start AND relay_rate.count < ?)
-       RETURNING count`,
-      key,
-      window,
-      cap
-    );
-  }
-  async allowRate(key, cap, now) {
-    const accepted = await this.rateStatement(key, cap, now).first("count");
-    return accepted !== null;
-  }
-  async claimWake(linkId, now) {
-    const claimed = await this.statement(
-      `INSERT INTO relay_wake (connection_id, link_id, last_wake_at) VALUES (?, ?, ?)
-       ON CONFLICT (connection_id, link_id) DO UPDATE SET last_wake_at = excluded.last_wake_at
-       WHERE relay_wake.last_wake_at IS NULL OR relay_wake.last_wake_at <= ? RETURNING last_wake_at`,
-      linkId,
-      now,
-      now - 9e4
-    ).first("last_wake_at");
-    return claimed !== null;
-  }
-  async acquireLease(linkId, key, now, ttl) {
-    const owner = crypto.randomUUID();
-    return this.statement(
-      `INSERT INTO relay_lock (connection_id, link_id, lock_key, owner, expires_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT (connection_id, link_id, lock_key) DO UPDATE SET
-       owner = excluded.owner, expires_at = excluded.expires_at
-       WHERE relay_lock.expires_at <= ? RETURNING owner`,
-      linkId,
-      key,
-      owner,
-      now + ttl,
-      now
-    ).first("owner");
-  }
-  releaseLease(linkId, key, owner) {
-    return this.statement(
-      "DELETE FROM relay_lock WHERE connection_id = ? AND link_id = ? AND lock_key = ? AND owner = ?",
-      linkId,
-      key,
-      owner
-    ).run();
-  }
-  prune(now) {
-    return this.db.batch([
-      this.statement(
-        `DELETE FROM relay_queue WHERE connection_id = ? AND seq IN (
-           SELECT seq FROM relay_queue WHERE connection_id = ? AND message_ts < ? ORDER BY message_ts LIMIT 100
-         )`,
-        this.connectionId,
-        Math.floor(now / 1e3) - QUEUE_TTL_SECONDS
-      ),
-      this.statement(
-        `DELETE FROM relay_seen WHERE connection_id = ? AND event_key IN (
-           SELECT event_key FROM relay_seen WHERE connection_id = ? AND expires_at <= ? LIMIT 100
-         )`,
-        this.connectionId,
-        now
-      ),
-      this.statement(
-        `DELETE FROM relay_rate WHERE connection_id = ? AND rate_key IN (
-           SELECT rate_key FROM relay_rate WHERE connection_id = ? AND window_start < ? LIMIT 100
-         )`,
-        this.connectionId,
-        Math.floor(now / 6e4) * 6e4
-      ),
-      this.statement(
-        `DELETE FROM relay_lock WHERE connection_id = ? AND (link_id, lock_key) IN (
-           SELECT link_id, lock_key FROM relay_lock WHERE connection_id = ? AND expires_at <= ? LIMIT 100
-         )`,
-        this.connectionId,
-        now
-      )
-    ]);
-  }
-};
-
-// ../../../workspaces/.opencode-persistent/opencode/worktree/d8a9ba/do-free-relays/relay/shared/provider-store.ts
-var PROGRESS_QUIET_MS = 2e3;
-var ProviderStore = class extends RelayStore {
-  static {
-    __name(this, "ProviderStore");
-  }
-  initializeLink(linkId, hash) {
-    return this.statement(
-      `INSERT INTO relay_link (connection_id, link_id, feed_id, bearer_hash)
-       SELECT ?1, ?2, '', ?3 FROM relay_target WHERE connection_id = ?1 AND links_version = 0
-       AND NOT EXISTS (SELECT 1 FROM relay_link WHERE connection_id = ?1)
-       ON CONFLICT DO NOTHING`,
-      linkId,
-      hash
-    ).run();
-  }
-  findFeed(hash, primary) {
-    return this.statement(
-      `SELECT * FROM relay_link WHERE connection_id = ? AND bearer_hash = ?
-       ORDER BY link_id = ? DESC, link_id LIMIT 1`,
-      hash,
-      primary
-    ).first();
-  }
-  async readFeed(hash, primary, allowInitial, limit, timeout, offset, signal) {
-    let poll = await this.beginFeedPoll(hash, primary, Date.now());
-    if (!poll && allowInitial && primary) {
-      await this.initializeLink(primary, hash);
-      poll = await this.beginFeedPoll(hash, primary, Date.now());
-    }
-    if (!poll) return { status: 401 };
-    const { link_id: linkId, bind_cursor: bindCursor, head, poll_gen: generation } = poll;
-    const cursor = bindCursor ?? (offset === null || offset > head ? head : Math.max(offset, 0));
-    const cap = Number.isFinite(limit) && limit >= 1 ? Math.min(Math.floor(limit), 100) : 50;
-    const deadline = Date.now() + Math.min(Math.max(timeout || 0, 0) * 1e3, POLL_HOLD_MS);
-    const tick = this.poll(linkId, cursor, cap, hash);
-    for (; ; ) {
-      if (signal.aborted) return { status: 499 };
-      const { results } = await tick.all();
-      if (results[0]?.poll_gen !== generation) return { status: 409 };
-      if (results[0].seq !== null) {
-        if (signal.aborted) return { status: 499 };
-        if (!await this.finishFeedPoll(linkId, generation, hash, bindCursor, results.map((row) => row.seq))) {
-          return { status: 409 };
-        }
-        return { status: 200, cursor: results[results.length - 1].seq, rows: results };
-      }
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) return { status: 200, cursor, rows: [] };
-      await new Promise((resolve) => {
-        const done = /* @__PURE__ */ __name(() => {
-          clearTimeout(timer);
-          signal.removeEventListener("abort", done);
-          resolve();
-        }, "done");
-        const timer = setTimeout(done, Math.min(POLL_TICK_MS, remaining));
-        if (signal.aborted) done();
-        else signal.addEventListener("abort", done, { once: true });
-      });
-    }
-  }
-  async syncLinks(version, links, confirmCapture = false) {
-    const rows = JSON.stringify(links);
-    const versionGuard = "EXISTS (SELECT 1 FROM relay_target WHERE connection_id = ?1 AND links_version <= ?2)";
-    const sameBind = `excluded.bind_pending = 1 AND excluded.chat_jid IS NULL
-      AND ${confirmCapture ? "relay_link.bind_pending = 1" : "excluded.bind_expires_at IS relay_link.bind_expires_at"}`;
-    const chat = `CASE WHEN ${sameBind} THEN relay_link.chat_jid ELSE excluded.chat_jid END`;
-    const pending = confirmCapture ? "excluded.bind_pending" : `CASE WHEN ${sameBind} AND relay_link.chat_jid IS NOT NULL THEN 0 ELSE excluded.bind_pending END`;
-    const results = await this.db.batch([
-      this.statement(
-        `INSERT INTO relay_link
-         (connection_id, link_id, feed_id, bearer_hash, chat_jid, workspace_id, auto_wake, bind_pending, bind_expires_at)
-         SELECT ?1, value ->> 'link_id', value ->> 'feed_id', value ->> 'bearer_hash', value ->> 'chat_jid',
-           value ->> 'workspace_id', value ->> 'auto_wake', value ->> 'bind_pending', value ->> 'bind_expires_at'
-         FROM json_each(?3) WHERE ${versionGuard}
-         ON CONFLICT (connection_id, link_id) DO UPDATE SET
-           feed_id = excluded.feed_id, bearer_hash = excluded.bearer_hash,
-           chat_jid = ${chat},
-           owner_user_id = CASE WHEN relay_link.chat_jid IS (${chat}) THEN relay_link.owner_user_id END,
-           workspace_id = excluded.workspace_id, auto_wake = excluded.auto_wake,
-           bind_pending = ${pending}, bind_expires_at = excluded.bind_expires_at,
-           poll_gen = relay_link.poll_gen + CASE WHEN relay_link.chat_jid IS NOT (${chat})
-             OR relay_link.bearer_hash IS NOT excluded.bearer_hash THEN 1 ELSE 0 END,
-           bind_cursor = CASE WHEN relay_link.chat_jid IS NOT NULL AND relay_link.chat_jid IS NOT (${chat})
-             THEN NULL ELSE relay_link.bind_cursor END
-         WHERE relay_link.feed_id IS NOT excluded.feed_id OR relay_link.bearer_hash IS NOT excluded.bearer_hash
-           OR relay_link.chat_jid IS NOT (${chat}) OR relay_link.workspace_id IS NOT excluded.workspace_id
-           OR relay_link.auto_wake IS NOT excluded.auto_wake OR relay_link.bind_pending IS NOT (${pending})
-           OR relay_link.bind_expires_at IS NOT excluded.bind_expires_at`,
-        version,
-        rows
-      ),
-      this.statement(
-        `DELETE FROM relay_link WHERE connection_id = ?1 AND ${versionGuard}
-         AND link_id NOT IN (SELECT value ->> 'link_id' FROM json_each(?3))`,
-        version,
-        rows
-      ),
-      this.statement(
-        "UPDATE relay_target SET links_version = ?2 WHERE connection_id = ?1 AND links_version < ?2",
-        version
-      ),
-      this.statement("SELECT links_version FROM relay_target WHERE connection_id = ?")
-    ]);
-    const current = results[3].results[0]?.links_version;
-    if (typeof current !== "number") throw new Error("Relay target is missing");
-    return current;
-  }
-  captureChat(chat, now, ownerUserId = null) {
-    return this.statement(
-      `UPDATE relay_link SET chat_jid = ?2, bind_pending = (?4 IS NOT NULL), owner_user_id = ?4,
-         bound_at = ?3, poll_gen = poll_gen + 1,
-         bind_cursor = COALESCE((SELECT max(q.seq) FROM relay_queue q
-           WHERE q.connection_id = ?1 AND q.link_id = relay_link.link_id), 0)
-       WHERE connection_id = ?1 AND link_id = (
-         SELECT link_id FROM relay_link WHERE connection_id = ?1
-           AND bind_pending = 1 AND chat_jid IS NULL AND bind_expires_at > ?3
-         ORDER BY link_id LIMIT 1
-       ) AND NOT EXISTS (SELECT 1 FROM relay_link WHERE connection_id = ?1 AND chat_jid = ?2)
-       RETURNING *`,
-      chat,
-      now,
-      ownerUserId
-    ).first();
-  }
-  bind(linkId, operationId, now) {
-    return this.statement(
-      `UPDATE relay_link SET operation_id = ?3, bound_at = ?4, poll_gen = poll_gen + 1,
-         bind_cursor = COALESCE((SELECT max(seq) FROM relay_queue WHERE connection_id = ?1 AND link_id = ?2), 0)
-       WHERE connection_id = ?1 AND link_id = ?2 AND (?3 IS NULL OR operation_id IS NOT ?3)
-       RETURNING *`,
-      linkId,
-      operationId,
-      now
-    ).first();
-  }
-  byMessageId(id, linkId) {
-    return this.statement(
-      `SELECT q.* FROM relay_queue q JOIN relay_link l
-       ON l.connection_id = q.connection_id AND l.link_id = q.link_id AND l.chat_jid = q.chat_jid
-       WHERE q.connection_id = ? AND q.link_id = ? AND q.wa_message_id = ? ORDER BY q.seq DESC LIMIT 1`,
-      linkId,
-      id
-    ).first();
-  }
-  botIdentity() {
-    return this.statement("SELECT bot_identity FROM relay_metrics WHERE connection_id = ?").first("bot_identity");
-  }
-  saveBot(bot, tokenHash) {
-    return this.statement(
-      `INSERT INTO relay_metrics (connection_id, bot_identity) VALUES (?, ?)
-       ON CONFLICT (connection_id) DO UPDATE SET bot_identity = excluded.bot_identity
-       WHERE relay_metrics.bot_identity IS NOT excluded.bot_identity`,
-      JSON.stringify({ ...bot, tokenHash })
-    ).run();
-  }
-  async accept(eventKey, link, cap, row, team) {
-    const now = Date.now();
-    const statements = [
-      this.seenStatement(eventKey, now),
-      this.rateStatement(`chat:${link.chat_jid}`, cap, now, true)
-    ];
-    if (team) statements.push(this.rateStatement(`team:${team.key}`, team.cap, now, true));
-    if (row) statements.push(this.enqueueStatement(row, true));
-    const results = await this.db.batch(statements);
-    const limited = !results[1].results.length ? "chat" : team && !results[2].results.length ? "team" : null;
-    return { duplicate: !results[0].results.length, limited, queued: row ? results.at(-1).results.length : 0 };
-  }
-  putPermission(linkId, key, requestId, chat, cardId, messageId, expires, thread = null) {
-    return this.statement(
-      `INSERT INTO relay_perm
-       (connection_id, link_id, permission_key, request_id, chat_jid, card_id, provider_message_id, expires_at, thread_ts)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (connection_id, link_id, permission_key) DO UPDATE SET chat_jid = excluded.chat_jid,
-         card_id = excluded.card_id, provider_message_id = excluded.provider_message_id,
-         expires_at = excluded.expires_at, thread_ts = excluded.thread_ts`,
-      linkId,
-      key,
-      requestId,
-      chat,
-      cardId,
-      messageId === null ? null : String(messageId),
-      expires,
-      thread
-    ).run();
-  }
-  permission(key, linkId = null) {
-    return this.statement(
-      "SELECT * FROM relay_perm WHERE connection_id = ?1 AND permission_key = ?2 AND (?3 IS NULL OR link_id = ?3) LIMIT 1",
-      key,
-      linkId
-    ).first();
-  }
-  expiredPermissions(now, limit) {
-    return this.statement("SELECT * FROM relay_perm WHERE connection_id = ? AND expires_at <= ? LIMIT ?", now, limit).all();
-  }
-  async resolvePermission(entry, rowId, reaction, expired, sender = null) {
-    const now = Date.now();
-    const comparison = expired ? "<=" : ">";
-    const match = `connection_id = ?1 AND link_id = ?2 AND permission_key = ?3 AND chat_jid = ?4
-      AND expires_at ${comparison} ?5 AND card_id = ?6`;
-    const args = [entry.link_id, entry.permission_key, entry.chat_jid, now, entry.card_id];
-    const [queued, claimed] = await this.db.batch([
-      this.statement(
-        `INSERT INTO relay_queue
-         (connection_id, link_id, account, wa_message_id, chat_jid, text, message_ts, context_id, sender_id, thread_ts)
-         SELECT p.connection_id, p.link_id, COALESCE(CAST(m.bot_identity ->> 'id' AS TEXT), m.bot_identity ->> 'botId', ''),
-           ?7, p.chat_jid, ?8, ?9, p.card_id, ?10, p.thread_ts
-         FROM (SELECT * FROM relay_perm WHERE ${match}) p
-         JOIN relay_link l ON l.connection_id = p.connection_id AND l.link_id = p.link_id AND l.chat_jid = p.chat_jid
-         LEFT JOIN relay_metrics m ON m.connection_id = p.connection_id WHERE 1
-         ON CONFLICT (connection_id, link_id, wa_message_id, chat_jid) DO NOTHING RETURNING seq`,
-        ...args,
-        rowId,
-        reaction,
-        Math.floor(now / 1e3),
-        sender
-      ),
-      this.statement(`DELETE FROM relay_perm WHERE ${match} RETURNING *`, ...args)
-    ]);
-    return { claimed: claimed.results.length > 0, queued: queued.results.length > 0 };
-  }
-  async setProgress(linkId, owner, chat, messageId, frame, now, expiresAt) {
-    const saved = await this.statement(
-      `INSERT INTO relay_placeholder
-         (connection_id, link_id, prompt_id, chat_jid, message_id, frame, edited_at, closed_at, expires_at)
-       SELECT ?1, ?2, '', ?3, ?4, ?5, ?6, ?7, ?8
-       WHERE EXISTS (SELECT 1 FROM relay_lock WHERE connection_id = ?1 AND link_id = ?2
-         AND lock_key = 'progress' AND owner = ?9 AND expires_at > ?6)
-       ON CONFLICT (connection_id, link_id, prompt_id) DO UPDATE SET chat_jid = excluded.chat_jid,
-         message_id = excluded.message_id, frame = excluded.frame, edited_at = excluded.edited_at,
-         closed_at = excluded.closed_at, expires_at = excluded.expires_at`,
-      linkId,
-      chat,
-      messageId,
-      frame,
-      now,
-      messageId ? null : now,
-      expiresAt,
-      owner
-    ).run();
-    return saved.meta.changes > 0;
-  }
-  expiredProgress(now, limit) {
-    return this.statement(
-      "SELECT * FROM relay_placeholder WHERE connection_id = ? AND expires_at <= ? AND message_id IS NOT NULL LIMIT ?",
-      now,
-      limit
-    ).all();
-  }
-  async maintenance(now) {
-    const cutoff = Math.floor(now / 1e3) - 120;
-    const [, binds, , pending] = await this.db.batch([
-      // A crashed sweep may have claimed notices that it never sent.
-      this.statement("UPDATE relay_queue SET notified = 0 WHERE connection_id = ? AND notified = 2"),
-      this.statement(
-        "UPDATE relay_link SET bind_pending = 0 WHERE connection_id = ? AND bind_pending = 1 AND chat_jid IS NULL AND bind_expires_at <= ?",
-        now
-      ),
-      this.statement(
-        "DELETE FROM relay_placeholder WHERE connection_id = ? AND message_id IS NULL AND expires_at <= ?",
-        now
-      ),
-      this.statement(
-        `SELECT l.link_id, l.chat_jid, l.auto_wake, q.thread_ts, COALESCE(w.attempts, 0) AS attempts
-         FROM (SELECT link_id, chat_jid, connection_id, message_ts, thread_ts FROM relay_queue
-            WHERE connection_id = ?1 AND notified = 0 AND message_ts < ?2 ORDER BY message_ts LIMIT 100) q
-         JOIN relay_link l
-           ON l.connection_id = q.connection_id AND l.link_id = q.link_id AND l.chat_jid = q.chat_jid
-         LEFT JOIN relay_wake w ON w.connection_id = q.connection_id AND w.link_id = q.link_id
-         WHERE l.bind_pending = 0 AND (l.auto_wake = 0 OR w.last_wake_at IS NULL OR w.last_wake_at <= ?3)
-         GROUP BY l.link_id ORDER BY min(q.message_ts) LIMIT 3`,
-        cutoff,
-        now - 9e4
-      )
-    ]);
-    return { bindsExpired: binds.meta.changes, pending: pending.results };
-  }
-  attemptRetry(linkId, chat, now) {
-    const cutoff = Math.floor(now / 1e3) - 120;
-    const pending = `EXISTS (SELECT 1 FROM relay_queue WHERE connection_id = ?1 AND link_id = ?2
-      AND chat_jid = ?3 AND notified = 0 AND message_ts < ?4)`;
-    return this.statement(
-      `INSERT INTO relay_wake (connection_id, link_id, last_wake_at, attempts)
-       SELECT ?1, ?2, ?5, 1 WHERE ${pending}
-       ON CONFLICT (connection_id, link_id) DO UPDATE SET last_wake_at = excluded.last_wake_at, attempts = relay_wake.attempts + 1
-       WHERE relay_wake.attempts < 3 AND (relay_wake.last_wake_at IS NULL OR relay_wake.last_wake_at <= ?6)
-       RETURNING attempts`,
-      linkId,
-      chat,
-      cutoff,
-      now,
-      now - 9e4
-    ).first("attempts");
-  }
-  async claimNotice(linkId, chat, now) {
-    const cutoff = Math.floor(now / 1e3) - 120;
-    const { results } = await this.statement(
-      `UPDATE relay_queue SET notified = 2 WHERE connection_id = ?1 AND link_id = ?2 AND chat_jid = ?3 AND notified = 0
-       AND seq IN (SELECT seq FROM relay_queue WHERE connection_id = ?1 AND link_id = ?2 AND chat_jid = ?3
-         AND notified = 0 AND message_ts < ?4 ORDER BY seq LIMIT 50) RETURNING seq`,
-      linkId,
-      chat,
-      cutoff
-    ).all();
-    return results.map((result) => result.seq);
-  }
-  async finishNotice(linkId, seqs, sent) {
-    const finish = this.statement(
-      `UPDATE relay_queue SET notified = ?4 WHERE connection_id = ?1 AND link_id = ?2 AND notified = 2
-       AND seq IN (SELECT value FROM json_each(?3))`,
-      linkId,
-      JSON.stringify(seqs),
-      sent ? 1 : 0
-    );
-    if (!sent) {
-      await finish.run();
-      return;
-    }
-    await this.db.batch([
-      finish,
-      this.statement(
-        "UPDATE relay_wake SET attempts = 0 WHERE connection_id = ? AND link_id = ? AND attempts > 0 AND changes() > 0",
-        linkId
-      )
-    ]);
-  }
-  reset() {
-    return this.db.batch([
-      ...["relay_queue", "relay_seen", "relay_placeholder", "relay_perm", "relay_wake"].map(
-        (table) => this.statement(`DELETE FROM ${table} WHERE connection_id = ?`)
-      ),
-      this.statement("DELETE FROM relay_lock WHERE connection_id = ? AND (lock_key = 'progress' OR lock_key LIKE 'progress:%')"),
-      this.statement(
-        `UPDATE relay_link SET bound_at = NULL, bind_cursor = NULL, operation_id = NULL, poll_gen = poll_gen + 1
-         WHERE connection_id = ? AND (bound_at IS NOT NULL OR operation_id IS NOT NULL OR last_poll_at IS NOT NULL)`
-      )
-    ]);
-  }
-};
-
-// ../../../workspaces/.opencode-persistent/opencode/worktree/d8a9ba/do-free-relays/relay/slack/src/store.ts
-var METRIC_COLUMNS = {
-  signature: ["last_signature_failure_at", "signature_failures"],
-  verification: ["last_verification_at", "url_verifications"],
-  interaction: ["last_interaction_at", null]
-};
-var SlackStore = class extends ProviderStore {
-  static {
-    __name(this, "SlackStore");
-  }
-  recordMetric(metric, now = Date.now()) {
-    const [timestamp, counter] = METRIC_COLUMNS[metric];
-    return this.statement(
-      `INSERT INTO relay_metrics (connection_id, ${timestamp}${counter ? `, ${counter}` : ""})
-       VALUES (?, ?${counter ? ", 1" : ""}) ON CONFLICT (connection_id) DO UPDATE SET
-       ${timestamp} = MAX(COALESCE(relay_metrics.${timestamp}, 0), excluded.${timestamp})
-       ${counter ? `, ${counter} = relay_metrics.${counter} + 1` : ""}`,
-      now
-    ).run();
-  }
-  touchEvent(team, app, now = Date.now()) {
-    return this.statement(
-      `INSERT INTO relay_metrics (connection_id, team_id, app_id, last_event_at) VALUES (?, ?, ?, ?)
-       ON CONFLICT (connection_id) DO UPDATE SET last_event_at = MAX(COALESCE(relay_metrics.last_event_at, 0), excluded.last_event_at),
-       team_id = COALESCE(excluded.team_id, relay_metrics.team_id), app_id = COALESCE(excluded.app_id, relay_metrics.app_id)
-       WHERE relay_metrics.last_event_at IS NULL OR excluded.last_event_at - relay_metrics.last_event_at >= 1000
-       OR (excluded.team_id IS NOT NULL AND excluded.team_id IS NOT relay_metrics.team_id)
-       OR (excluded.app_id IS NOT NULL AND excluded.app_id IS NOT relay_metrics.app_id)`,
-      team,
-      app,
-      now
-    ).run();
-  }
-  metrics() {
-    return this.statement("SELECT * FROM relay_metrics WHERE connection_id = ?").first();
-  }
-  counts() {
-    return this.statement(
-      `SELECT (SELECT count(*) FROM relay_queue q JOIN relay_link l
-               ON l.connection_id = q.connection_id AND l.link_id = q.link_id AND l.chat_jid = q.chat_jid
-               WHERE q.connection_id = ?1 AND q.notified = 0) AS queued,
-              (SELECT count(*) FROM relay_placeholder WHERE connection_id = ?1 AND message_id IS NOT NULL) AS placeholders`
-    ).first();
-  }
-  firstPending(linkId, chat) {
-    return this.statement(
-      `SELECT thread_ts FROM relay_queue WHERE connection_id = ? AND link_id = ? AND chat_jid = ? AND notified = 0
-       ORDER BY seq LIMIT 1`,
-      linkId,
-      chat
-    ).first();
-  }
-  stageProgress(row, frame, now, ttl) {
-    return this.statement(
-      `INSERT INTO relay_placeholder (connection_id, link_id, prompt_id, chat_jid, thread_ts, pending_frame, generation, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-       ON CONFLICT (connection_id, link_id, prompt_id) DO UPDATE SET pending_frame = excluded.pending_frame,
-       generation = relay_placeholder.generation + 1, expires_at = excluded.expires_at, closed_at = NULL
-       WHERE (relay_placeholder.closed_at IS NULL OR relay_placeholder.closed_at <= ?)
-       AND (relay_placeholder.pending_frame IS NOT excluded.pending_frame OR relay_placeholder.message_id IS NULL
-         OR relay_placeholder.generation > relay_placeholder.applied_generation OR relay_placeholder.expires_at <= ?) RETURNING generation`,
-      row.link_id,
-      row.wa_message_id,
-      row.chat_jid,
-      row.thread_ts,
-      frame,
-      now + ttl,
-      now - PROGRESS_QUIET_MS,
-      now + ttl / 2
-    ).first("generation");
-  }
-  saveProgress(entry, owner, messageId, now) {
-    return this.statement(
-      `UPDATE relay_placeholder SET message_id = ?5, frame = ?6, applied_generation = ?7, edited_at = ?8
-       WHERE connection_id = ?1 AND link_id = ?2 AND prompt_id = ?3 AND closed_at IS NULL
-         AND EXISTS (SELECT 1 FROM relay_lock WHERE connection_id = ?1 AND link_id = ?2
-           AND lock_key = 'progress:' || ?3 AND owner = ?4 AND expires_at > ?8)`,
-      entry.link_id,
-      entry.prompt_id,
-      owner,
-      messageId,
-      entry.pending_frame,
-      entry.generation,
-      now
-    ).run();
-  }
-  closeMarker(linkId, prompt, chat, now) {
-    return this.statement(
-      `INSERT INTO relay_placeholder (connection_id, link_id, prompt_id, chat_jid, closed_at, expires_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-       ON CONFLICT (connection_id, link_id, prompt_id) DO UPDATE SET
-       closed_at = excluded.closed_at, pending_frame = NULL, expires_at = excluded.expires_at
-       WHERE relay_placeholder.closed_at IS NULL OR relay_placeholder.closed_at <= ?7`,
-      linkId,
-      prompt,
-      chat,
-      now,
-      now + PROGRESS_QUIET_MS,
-      now - PROGRESS_QUIET_MS
-    ).run();
-  }
-  async clearProgress(entry, owner) {
-    const now = Date.now();
-    return this.statement(
-      `UPDATE relay_placeholder SET message_id = NULL, pending_frame = NULL, frame = NULL, closed_at = ?5, expires_at = ?6
-       WHERE connection_id = ?1 AND link_id = ?2 AND prompt_id = ?3 AND EXISTS (
-         SELECT 1 FROM relay_lock WHERE connection_id = ?1 AND link_id = ?2 AND lock_key = 'progress:' || ?3
-           AND owner = ?4 AND expires_at > ?5)`,
-      entry.link_id,
-      entry.prompt_id,
-      owner,
-      now,
-      now + PROGRESS_QUIET_MS
-    ).run();
-  }
-  progressForLink(linkId, limit) {
-    return this.statement(
-      "SELECT * FROM relay_placeholder WHERE connection_id = ? AND link_id = ? AND message_id IS NOT NULL LIMIT ?",
-      linkId,
-      limit
-    ).all();
-  }
-};
-
-// ../../../workspaces/.opencode-persistent/opencode/worktree/d8a9ba/do-free-relays/relay/slack/src/slack-session.ts
-var BIND_WINDOW_MS = 10 * 6e4;
-var PLACEHOLDER_TTL_MS = 10 * 6e4;
-var PERM_TTL_MS = 10 * 6e4;
-var RATE_LIMIT_PER_MIN = 60;
-var TEAM_RATE_LIMIT_PER_MIN = 240;
-var EDIT_COALESCE_MS = 1200;
+// src/slack-session.ts
+var PROGRESS_LEASE_MS = 45e3;
+var SWEEP_BUDGET_MS = 16e3;
 var SECTION_LIMIT = 3e3;
-var json = /* @__PURE__ */ __name((data, status = 200) => Response.json(data, { status }), "json");
-function sleep2(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+var HELP_LINE = "Commands: !stop, !status, !new, !workspaces, !wake, !sleep, !autowake on|off, !link.";
+var PERM_EMOJI = { allow: "\u{1F44D}", deny: "\u{1F44E}" };
+var EMPTY_METRICS = {
+  signature_failures: 0,
+  url_verifications: 0,
+  last_event_at: null,
+  last_verification_at: null,
+  last_interaction_at: null,
+  last_signature_failure_at: null
+};
+function json(data, status = 200) {
+  const init = typeof status === "number" ? { status } : { status: status.status ?? 200, headers: status.headers };
+  return Response.json(data, init);
 }
-__name(sleep2, "sleep");
-async function sha256Hex(value) {
-  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
-  return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
-}
-__name(sha256Hex, "sha256Hex");
-function safeEqual(a, b) {
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-__name(safeEqual, "safeEqual");
 function agentError(status, code, message, details, headers) {
   return Response.json(
     {
@@ -903,28 +1966,23 @@ function agentError(status, code, message, details, headers) {
     { status, headers }
   );
 }
-__name(agentError, "agentError");
 function parseUserParticipant(value) {
   if (typeof value !== "string") return null;
   const match = /^user:([A-Za-z0-9_-]+)$/.exec(value);
   return match ? match[1] : null;
 }
-__name(parseUserParticipant, "parseUserParticipant");
 function isDmChannel(channel) {
   return channel.startsWith("D");
 }
-__name(isDmChannel, "isDmChannel");
 function eventThreadKey(channel, threadTs, ts) {
   const root = typeof threadTs === "string" && threadTs ? threadTs : null;
   return isDmChannel(channel) ? root : root ?? ts;
 }
-__name(eventThreadKey, "eventThreadKey");
 function interactionThreadKey(channel, messageTs, messageThreadTs) {
   const root = typeof messageThreadTs === "string" && messageThreadTs ? messageThreadTs : null;
   if (isDmChannel(channel)) return root;
   return root ?? (messageTs || null);
 }
-__name(interactionThreadKey, "interactionThreadKey");
 function powerFailureText(result) {
   const err = result.body.edge?.error ?? result.body.error;
   switch (err) {
@@ -947,7 +2005,6 @@ function powerFailureText(result) {
       return "Couldn't start the workspace. Check the dashboard.";
   }
 }
-__name(powerFailureText, "powerFailureText");
 async function edgePower(env, action, requestId, linkId, enabled, timeout = 15e3) {
   const url = env.WA_POWER_URL;
   const target = linkId ?? env.LINK_ID;
@@ -958,7 +2015,7 @@ async function edgePower(env, action, requestId, linkId, enabled, timeout = 15e3
     const response = await fetch(url, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${env.CONNECTION_TOKEN ?? env.BEARER_TOKEN}`,
+        authorization: `Bearer ${env.BEARER_TOKEN}`,
         "content-type": "application/json",
         "x-power-request-id": requestId
       },
@@ -981,12 +2038,12 @@ async function edgePower(env, action, requestId, linkId, enabled, timeout = 15e3
     clearTimeout(timer);
   }
 }
-__name(edgePower, "edgePower");
-var HELP_LINE = "Commands: !stop, !status, !new, !workspaces, !wake, !sleep, !autowake on|off, !link.";
+function wait2(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 function truncateSection(text) {
   return text.length <= SECTION_LIMIT ? text : text.slice(0, SECTION_LIMIT - 3) + "...";
 }
-__name(truncateSection, "truncateSection");
 function progressBlocks(text) {
   return [
     { type: "section", text: { type: "mrkdwn", text: truncateSection(text) } },
@@ -1002,15 +2059,14 @@ function progressBlocks(text) {
     }
   ];
 }
-__name(progressBlocks, "progressBlocks");
 function controlBlocks(text) {
-  const btn = /* @__PURE__ */ __name((label, value, style) => ({
+  const btn = (label, value, style) => ({
     type: "button",
     text: { type: "plain_text", text: label },
     ...style ? { style } : {},
     action_id: `oc_ctl_${value}`,
     value
-  }), "btn");
+  });
   return [
     { type: "section", text: { type: "mrkdwn", text: truncateSection(text) } },
     {
@@ -1025,7 +2081,6 @@ function controlBlocks(text) {
     }
   ];
 }
-__name(controlBlocks, "controlBlocks");
 function permissionBlocks(text, requestId) {
   return [
     { type: "section", text: { type: "mrkdwn", text: truncateSection(text) } },
@@ -1050,51 +2105,64 @@ function permissionBlocks(text, requestId) {
     }
   ];
 }
-__name(permissionBlocks, "permissionBlocks");
 function cardTextBlocks(text) {
   return [{ type: "section", text: { type: "mrkdwn", text: truncateSection(text) } }];
 }
-__name(cardTextBlocks, "cardTextBlocks");
+async function metricsGet(store) {
+  const rows = await store.db.prepare("SELECT value FROM relay_meta WHERE connection_id = ? AND key = 'metrics'").bind(store.connectionId).all();
+  try {
+    return { ...EMPTY_METRICS, ...JSON.parse(rows.results?.[0]?.value ?? "{}") };
+  } catch {
+    return { ...EMPTY_METRICS };
+  }
+}
+async function metricsSet(store, next) {
+  await store.db.prepare(
+    "INSERT INTO relay_meta (connection_id, key, value) VALUES (?, 'metrics', ?) ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value"
+  ).bind(store.connectionId, JSON.stringify(next)).run();
+}
+async function metricsTouch(store, field, increment = false) {
+  const m = await metricsGet(store);
+  if (increment) {
+    m[field] = Number(m[field] ?? 0) + 1;
+  } else {
+    m[field] = (/* @__PURE__ */ new Date()).toISOString();
+  }
+  await metricsSet(store, m);
+}
+async function eventIdentityGet(store) {
+  const rows = await store.db.prepare("SELECT value FROM relay_meta WHERE connection_id = ? AND key = 'event_identity'").bind(store.connectionId).all();
+  try {
+    return JSON.parse(rows.results?.[0]?.value ?? "{}");
+  } catch {
+    return {};
+  }
+}
+async function eventIdentitySet(store, next) {
+  await store.db.prepare(
+    "INSERT INTO relay_meta (connection_id, key, value) VALUES (?, 'event_identity', ?) ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value"
+  ).bind(store.connectionId, JSON.stringify(next)).run();
+}
+function slackQueueRow(account, chat, row) {
+  return {
+    account,
+    id: row.id,
+    text: row.text,
+    messageTs: row.ts,
+    senderId: row.senderId ?? null,
+    threadTs: row.threadTs ?? null,
+    contextId: row.contextId ?? null
+  };
+}
 var SlackRelay = class {
   constructor(env, ctx) {
     this.env = env;
     this.ctx = ctx;
-    this.store = new SlackStore(env.RELAY_DB, env.CONNECTION_ID);
-  }
-  env;
-  ctx;
-  static {
-    __name(this, "SlackRelay");
+    this.store = new ProviderStore(env.RELAY_DB, env.CONNECTION_ID || env.LINK_ID || "default");
   }
   store;
-  async ensureBot(refresh = false) {
-    const tokenHash = await sha256Hex(this.env.SLACK_BOT_TOKEN);
-    const saved = await this.store.botIdentity();
-    const cached = saved ? JSON.parse(saved) : null;
-    const current = cached?.tokenHash === tokenHash ? cached : null;
-    if (current && !refresh) return current;
-    const fresh = await authTest(this.env.SLACK_BOT_TOKEN);
-    if (fresh) await this.store.saveBot(fresh, tokenHash);
-    return fresh ?? current;
-  }
-  async recordSignatureFailure(route) {
-    await this.store.recordMetric("signature");
-    console.log(JSON.stringify({ event: "signature.failed", route }));
-  }
-  async recordVerification(route) {
-    await this.store.recordMetric("verification");
-    console.log(JSON.stringify({ event: "url_verification", route }));
-  }
-  async recordInteraction() {
-    await this.store.recordMetric("interaction");
-    console.log(JSON.stringify({ event: "interactivity.handled" }));
-  }
-  async initialLink() {
-    const id = this.env.LINK_ID?.trim();
-    if (id && this.env.BEARER_TOKEN) await this.store.initializeLink(id, await sha256Hex(this.env.BEARER_TOKEN));
-  }
-  async links() {
-    return (await this.store.links()).results;
+  links() {
+    return this.store.listLinks();
   }
   async primaryLink() {
     let links = await this.links();
@@ -1102,160 +2170,197 @@ var SlackRelay = class {
       await this.initialLink();
       links = await this.links();
     }
-    return links.find((row) => row.link_id === this.env.LINK_ID) ?? links[0];
+    return links.find((link) => link.link_id === this.env.LINK_ID) ?? links[0] ?? null;
+  }
+  async initialLink() {
+    const id = this.env.LINK_ID?.trim();
+    if (id && this.env.BEARER_TOKEN) {
+      await this.store.initializeLink(id, await sha256Hex(this.env.BEARER_TOKEN));
+    }
   }
   async feedLink(presented) {
     if (!presented) return null;
     const hash = await sha256Hex(presented);
     const primary = this.env.LINK_ID ?? "";
     const link = await this.store.findFeed(hash, primary);
-    if (link || !safeEqual(presented, this.env.BEARER_TOKEN)) return link;
+    if (link || !secretEquals(presented, this.env.BEARER_TOKEN)) return link;
     await this.initialLink();
     return this.store.findFeed(hash, primary);
   }
-  async sendText(channel, text, threadTs, mark = true, maxRetries) {
-    const rendered = mark ? withAgentMark(waToSlackMrkdwn(text)) : waToSlackMrkdwn(text);
-    return postMessage(this.env.SLACK_BOT_TOKEN, channel, rendered, { threadTs, maxRetries });
+  async ensureBot() {
+    const tokenHash = await sha256Hex(this.env.SLACK_BOT_TOKEN);
+    const cached = await this.store.botIdentity();
+    if (cached?.tokenHash === tokenHash) return cached;
+    const fresh = await authTest(this.env.SLACK_BOT_TOKEN);
+    if (fresh) await this.store.saveBot({ ...fresh, tokenHash }, tokenHash);
+    return fresh;
   }
-  /** Part 6 control card: section text plus Stop/New/Workspaces/Status/Wake. */
-  async sendControlCard(channel, text, threadTs) {
-    const rendered = withAgentMark(waToSlackMrkdwn(text));
-    return postMessage(this.env.SLACK_BOT_TOKEN, channel, rendered, {
-      threadTs: threadTs ?? void 0,
-      blocks: controlBlocks(rendered)
-    });
+  permTtlMs() {
+    const parsed = Number(this.env.PERM_TTL_MS);
+    return parsed > 0 ? parsed : PERM_TTL_MS;
   }
-  /** Slack event_callback envelope: verify (front) → dedupe → filter → allowlist → queue. */
-  async ingest(payload) {
-    if (!payload || typeof payload !== "object" || payload.type !== "event_callback") {
+  coalesceMs() {
+    const parsed = Number(this.env.EDIT_COALESCE_MS);
+    return Number.isFinite(parsed) && parsed >= 0 ? parsed : EDIT_COALESCE_MS;
+  }
+  placeholderTtlMs() {
+    const parsed = Number(this.env.PLACEHOLDER_TTL_MS);
+    return parsed > 0 ? parsed : PLACEHOLDER_TTL_MS;
+  }
+  // ---------- webhook ingest ----------
+  /** POST /webhook — Slack event. Verify (front) → dedupe → allowlist → queue. */
+  async ingest(body) {
+    if (!body || typeof body !== "object" || body.type !== "event_callback") {
       return json({ ok: true });
     }
-    const eventId = typeof payload.event_id === "string" ? payload.event_id : "";
+    const eventId = typeof body.event_id === "string" ? body.event_id : "";
     if (!eventId) return json({ ok: true, ignored: "missing_event_id" });
-    const duplicate = /* @__PURE__ */ __name(() => json({ ok: true, duplicate: true }), "duplicate");
-    if (await this.store.statement(
-      "SELECT 1 FROM relay_seen WHERE connection_id = ? AND event_key = ? AND expires_at > ?",
-      eventId,
-      Date.now()
-    ).first()) return duplicate();
+    const duplicate = () => json({ ok: true, duplicate: true });
+    const ev = body.event;
+    if (!ev || typeof ev !== "object") {
+      if (!await this.store.claimSeen(eventId)) return duplicate();
+      return json({ ok: true, ignored: "missing_event" });
+    }
+    const type = typeof ev.type === "string" ? ev.type : "";
+    if (type !== "app_mention" && type !== "message") {
+      if (!await this.store.claimSeen(eventId)) return duplicate();
+      return json({ ok: true, ignored: "event_type" });
+    }
+    const subtype = typeof ev.subtype === "string" ? ev.subtype : "";
+    if (subtype && subtype !== "thread_broadcast") {
+      if (!await this.store.claimSeen(eventId)) return duplicate();
+      return json({ ok: true, ignored: "subtype" });
+    }
+    if (ev.bot_id || ev.app_id) {
+      if (!await this.store.claimSeen(eventId)) return duplicate();
+      return json({ ok: true, ignored: "bot" });
+    }
+    const userId = typeof ev.user === "string" ? ev.user : "";
     const bot = await this.ensureBot();
     if (!bot) {
       console.log(JSON.stringify({ event: "ingest.auth_failed" }));
       return json({ ok: false, error: "auth_failed" }, 503);
     }
-    const teamId = typeof payload.team_id === "string" && payload.team_id ? payload.team_id : bot.teamId || null;
-    const appId = typeof payload.api_app_id === "string" && payload.api_app_id ? payload.api_app_id : null;
-    const noteEvent = /* @__PURE__ */ __name(async () => {
-      if (!await this.store.markSeen(eventId, Date.now())) return false;
-      await this.store.touchEvent(teamId, appId);
-      return true;
-    }, "noteEvent");
-    const ignored = /* @__PURE__ */ __name(async (reason) => await noteEvent() ? json({ ok: true, ignored: reason }) : duplicate(), "ignored");
-    const ev = payload.event;
-    if (!ev || typeof ev !== "object") return ignored("missing_event");
-    const type = typeof ev.type === "string" ? ev.type : "";
-    if (type !== "app_mention" && type !== "message") {
-      return ignored("event_type");
+    if (!userId || userId === bot.userId) {
+      if (!await this.store.claimSeen(eventId)) return duplicate();
+      return json({ ok: true, ignored: "self" });
     }
-    const subtype = typeof ev.subtype === "string" ? ev.subtype : "";
-    if (subtype && subtype !== "thread_broadcast") {
-      return ignored("subtype");
-    }
-    if (ev.bot_id || ev.app_id) return ignored("bot");
-    const userId = typeof ev.user === "string" ? ev.user : "";
-    if (!userId || userId === bot.userId) return ignored("self");
     const channel = typeof ev.channel === "string" ? ev.channel : "";
     const ts = typeof ev.ts === "string" ? ev.ts : "";
     const rawText = typeof ev.text === "string" ? ev.text : "";
-    if (!channel || !ts || !rawText) return ignored("missing_fields");
+    if (!channel || !ts || !rawText) {
+      if (!await this.store.claimSeen(eventId)) return duplicate();
+      return json({ ok: true, ignored: "missing_fields" });
+    }
     const isDm = ev.channel_type === "im" || isDmChannel(channel);
     if (type === "message" && !isDm && subtype !== "thread_broadcast") {
-      return ignored("channel_message");
+      if (!await this.store.claimSeen(eventId)) return duplicate();
+      return json({ ok: true, ignored: "channel_message" });
     }
     let text = rawText;
     if (type === "app_mention" && bot.userId) {
       text = text.replace(new RegExp(`<@${bot.userId}(?:\\|[^>]+)?>`, "g"), " ");
     }
     text = text.trim();
-    if (!text) return ignored("empty_text");
+    if (!text) {
+      if (!await this.store.claimSeen(eventId)) return duplicate();
+      return json({ ok: true, ignored: "empty_text" });
+    }
+    await metricsTouch(this.store, "last_event_at");
+    const teamId = typeof body.team_id === "string" ? body.team_id : "";
+    const appId = typeof body.api_app_id === "string" ? body.api_app_id : "";
+    if (teamId || appId) {
+      const current = await eventIdentityGet(this.store);
+      const next = { ...current, ...teamId ? { teamId } : {}, ...appId ? { appId } : {} };
+      await eventIdentitySet(this.store, next);
+    }
     const threadTs = eventThreadKey(channel, ev.thread_ts, ts);
-    const links = await this.links();
-    let link = links.find((entry) => entry.chat_jid === channel);
+    let link = (await this.links()).find((entry) => entry.chat_jid === channel) ?? null;
     let captured = false;
     if (!link) {
-      const claim = await this.store.captureChat(channel, Date.now(), userId);
-      captured = Boolean(claim);
-      link = claim ?? (await this.links()).find((entry) => entry.chat_jid === channel);
+      const pending = (await this.links()).find(
+        (l) => l.bind_pending === 1 && l.chat_jid === null && (l.bind_expires_at ?? 0) > Date.now()
+      );
+      if (pending) {
+        const claimed = await this.store.captureChat(channel, Date.now(), userId, true);
+        captured = Boolean(claimed);
+        link = claimed ?? (await this.links()).find((entry) => entry.link_id === pending.link_id) ?? null;
+        if (!link) {
+          if (!await this.store.claimSeen(eventId)) return duplicate();
+          console.log(JSON.stringify({ event: "ingest.dropped", chat: channel, event_id: eventId }));
+          return json({ ok: true, dropped: "not_allowlisted" });
+        }
+      } else {
+        if (!await this.store.claimSeen(eventId)) return duplicate();
+        console.log(JSON.stringify({ event: "ingest.dropped", chat: channel, event_id: eventId }));
+        const hasBoundChat = (await this.links()).some((entry) => entry.chat_jid);
+        await this.sendControlCard(
+          channel,
+          hasBoundChat ? "This OpenCode app is linked to another chat. Unlink its workspace in the dashboard to re-link." : "No workspace is linked to this Slack app. Link a workspace in the dashboard, then send a message here.",
+          threadTs
+        );
+        return json({ ok: true, dropped: "not_allowlisted" });
+      }
     }
-    if (!link) {
-      if (!await noteEvent()) return duplicate();
-      await this.sendText(channel, links.some((entry) => entry.chat_jid) ? "This OpenCode app is linked to another chat. Unlink its workspace in the dashboard to re-link." : "No workspace is linked to this Slack app. Link a workspace in the dashboard, then send a message here.", threadTs, false);
-      return json({ ok: true, dropped: "not_allowlisted" });
-    }
+    const account = bot.botId;
     const command = parseSlackCommand(text);
-    const row = !command || command.action === "passthrough" && command.text !== "/status" ? this.queueRow(link, bot.botId, {
+    const nonQueueable = Boolean(command && (command.action !== "passthrough" || command.text === "/status"));
+    const cap = Number(this.env.RATE_LIMIT_PER_MIN) || RATE_LIMIT_PER_MIN;
+    const team = teamId ? { key: `team:${teamId}`, cap: Number(this.env.TEAM_RATE_LIMIT_PER_MIN) || TEAM_RATE_LIMIT_PER_MIN } : void 0;
+    const row = nonQueueable ? void 0 : slackQueueRow(account, channel, {
       id: ts,
       senderId: userId,
-      text: command?.action === "passthrough" ? command.text : text,
+      threadTs,
+      text: command ? command.text : text,
       ts: Math.floor(Number(ts) || Date.now() / 1e3),
-      threadTs
-    }) : void 0;
-    const accepted = await this.store.accept(
-      eventId,
-      link,
-      Number(this.env.RATE_LIMIT_PER_MIN) || RATE_LIMIT_PER_MIN,
-      row,
-      teamId ? { key: teamId, cap: Number(this.env.TEAM_RATE_LIMIT_PER_MIN) || TEAM_RATE_LIMIT_PER_MIN } : void 0
-    );
+      contextId: null
+    });
+    const accepted = await this.store.accept(eventId, link, cap, row, team);
     if (captured) {
-      await this.sendControlCard(channel, "Slack connected. Send a prompt to begin; !wake / !sleep / !autowake control power.", threadTs);
+      console.log(JSON.stringify({ event: "bind.chat_captured", chat: channel, link_id: link.link_id }));
+      await this.sendControlCard(
+        channel,
+        "Slack connected. Send a prompt to begin; !wake / !sleep / !autowake control power.",
+        threadTs
+      );
     }
     if (accepted.duplicate) return duplicate();
-    await this.store.touchEvent(teamId, appId);
-    if (accepted.limited) return json({ ok: true, dropped: "rate_limited" });
-    if (row) {
-      if (accepted.queued) this.wakeOnInbound(link, threadTs);
-      return json({ ok: true, queued: accepted.queued, ...command ? { handled: "chat_command" } : {} });
+    if (accepted.limited) {
+      console.log(JSON.stringify({ event: "ingest.rate_limited", chat: channel, event_id: eventId, scope: accepted.limited }));
+      return json({ ok: true, dropped: "rate_limited" });
     }
-    if (command?.action === "passthrough") {
-      await this.sendControlCard(channel, "Workspace controls \u2014 pick an action, or send a prompt:", threadTs);
-      return json({ ok: true, handled: "chat_command", card: "controls" });
+    if (command) {
+      if (command.action !== "passthrough") {
+        await this.handleChatCommand(link, command, channel, threadTs);
+        return json({ ok: true, handled: "chat_command" });
+      }
+      if (command.text === "/status") {
+        await this.sendControlCard(channel, "Workspace controls \u2014 pick an action, or send a prompt:", threadTs);
+        return json({ ok: true, handled: "chat_command", card: "controls" });
+      }
+      if (accepted.queued) this.wakeOnInbound(link);
+      return json({ ok: true, queued: accepted.queued, handled: "chat_command" });
     }
-    if (command) await this.handleChatCommand(link, command, channel, threadTs);
-    return json({ ok: true, handled: "chat_command" });
+    if (accepted.queued) this.wakeOnInbound(link);
+    return json({ ok: true, queued: accepted.queued });
   }
-  queueRow(link, account, row) {
-    return {
-      link_id: link.link_id,
-      account,
-      wa_message_id: row.id,
-      chat_jid: link.chat_jid,
-      sender_id: row.senderId ?? null,
-      thread_ts: row.threadTs ?? null,
-      text: row.text,
-      message_ts: row.ts,
-      context_id: row.contextId ?? null,
-      media_mime: null,
-      media_name: null,
-      media_voice: 0,
-      media_meta: null
-    };
-  }
-  wakeOnInbound(link, threadTs, retries) {
-    if (!link.chat_jid || link.bind_pending || !link.auto_wake) return;
+  wakeOnInbound(link) {
+    if (link.auto_wake !== 1 || !link.chat_jid || link.bind_pending === 1) return;
+    const linkId = link.link_id;
     const chat = link.chat_jid;
-    this.ctx.waitUntil(this.store.claimWake(link.link_id, Date.now()).then(async (claimed) => {
-      if (claimed) await this.autoWake(link.link_id, chat, threadTs, retries);
-    }).catch(() => console.warn(JSON.stringify({ event: "wake.failed", link_id: link.link_id }))));
+    const wake = this.store.claimWake(linkId).then((claimed) => {
+      if (claimed) return this.autoWake(linkId, chat);
+    });
+    this.ctx.waitUntil(wake.catch(() => console.warn(JSON.stringify({ event: "wake.failed", link_id: linkId }))));
   }
-  async autoWake(linkId, chat, threadTs, retries) {
+  async autoWake(linkId, chat, retries) {
     const result = await edgePower(this.env, "wake", crypto.randomUUID(), linkId, void 0, retries === 0 ? 4e3 : 15e3);
     if (result.status >= 200 && result.status < 300) {
       const edge = result.body.edge ?? {};
-      if (!edge.already) await this.sendText(chat, "Starting the workspace\u2026", threadTs, true, retries);
+      if (!edge.already) await this.sendText(chat, "Starting the workspace\u2026");
       return;
     }
-    await this.sendText(chat, powerFailureText(result), threadTs, true, retries);
+    await this.sendText(chat, powerFailureText(result));
   }
   async handleChatCommand(link, command, chat, threadTs) {
     console.log(JSON.stringify({ event: "chat.command", action: command.action, link_id: link.link_id }));
@@ -1263,7 +2368,6 @@ var SlackRelay = class {
       await this.sendText(chat, HELP_LINE, threadTs);
       return;
     }
-    if (command.action === "passthrough") return;
     if (command.action === "link") {
       await this.sendText(
         chat,
@@ -1274,13 +2378,8 @@ var SlackRelay = class {
     }
     const requestId = crypto.randomUUID();
     const action = command.action === "auto_wake" && command.enabled !== void 0 ? "set_auto_wake" : command.action;
-    const result = await edgePower(
-      this.env,
-      action,
-      requestId,
-      link.link_id,
-      command.action === "auto_wake" ? command.enabled : void 0
-    );
+    const powerAction = action === "wake" || action === "sleep" || action === "auto_wake" || action === "set_auto_wake" ? action : "wake";
+    const result = await edgePower(this.env, powerAction, requestId, link.link_id, command.action === "auto_wake" ? command.enabled : void 0);
     const ok = result.status >= 200 && result.status < 300;
     let reply;
     if (!ok) {
@@ -1300,6 +2399,7 @@ var SlackRelay = class {
     }
     await this.sendText(chat, reply, threadTs);
   }
+  // ---------- interactivity ----------
   async handleInteractivity(payload) {
     if (!payload || typeof payload !== "object") return json({ ok: true });
     if (payload.type !== "block_actions") return json({ ok: true, ignored: "type" });
@@ -1310,27 +2410,23 @@ var SlackRelay = class {
     const value = typeof action.value === "string" ? action.value : "";
     const triggerId = typeof payload.trigger_id === "string" ? payload.trigger_id : "";
     const actionTs = typeof action.action_ts === "string" ? action.action_ts : typeof payload.action_ts === "string" ? payload.action_ts : "";
-    const container = payload.container ?? {};
     const channelObj = payload.channel ?? {};
-    const messageObj = payload.message ?? {};
     const userObj = payload.user ?? {};
-    const channel = typeof channelObj.id === "string" ? channelObj.id : typeof container.channel_id === "string" ? container.channel_id : "";
-    const userId = typeof userObj.id === "string" ? userObj.id : "";
-    const messageTs = typeof messageObj.ts === "string" ? messageObj.ts : typeof container.message_ts === "string" ? container.message_ts : "";
+    const messageObj = payload.message ?? {};
+    const container = payload.container;
+    const channel = (typeof channelObj.id === "string" ? channelObj.id : container?.channel_id ?? "") || "";
+    const userId = (typeof userObj.id === "string" ? userObj.id : "") || "";
+    const messageTs = (typeof messageObj.ts === "string" ? messageObj.ts : container?.message_ts ?? "") || "";
     const dedupeKey = `int:${triggerId || `${channel}:${messageTs}:${actionId}:${value}`}:${actionTs}`;
-    if (!await this.store.markSeen(dedupeKey, Date.now())) return json({ ok: true, duplicate: true });
-    const link = (await this.links()).find((entry) => entry.chat_jid === channel);
+    if (!await this.store.claimSeen(dedupeKey)) return json({ ok: true, duplicate: true });
+    await metricsTouch(this.store, "last_interaction_at");
+    const link = (await this.links()).find((l) => l.chat_jid === channel);
     if (!link) {
       console.log(JSON.stringify({ event: "interactivity.dropped", chat: channel || null }));
       return json({ ok: true, dropped: "not_allowlisted" });
     }
     if (actionId.startsWith("oc_perm")) {
-      return this.handlePermissionAction(link, {
-        value,
-        channel,
-        userId,
-        messageTs
-      });
+      return this.handlePermissionAction(link, { value, channel, userId });
     }
     if (actionId.startsWith("oc_ctl")) {
       const messageThreadTs = typeof messageObj.thread_ts === "string" ? messageObj.thread_ts : null;
@@ -1355,103 +2451,77 @@ var SlackRelay = class {
       return json({ ok: true, ignored: "value" });
     }
     const entry = await this.store.permission(requestId, link.link_id);
-    if (!entry || entry.chat_jid !== ctx.channel || entry.card_id !== ctx.messageTs) return json({ ok: true, expired: true });
+    if (!entry || entry.expires_at <= Date.now() || entry.chat_jid !== ctx.channel) {
+      if (entry && entry.expires_at <= Date.now()) {
+        console.log(JSON.stringify({ event: "perm.expired", link_id: entry.link_id, request_id: entry.request_id }));
+      }
+      return json({ ok: true, expired: true });
+    }
+    const result = await this.store.resolvePermission(entry, `int:${requestId}`, PERM_EMOJI[choice], false, ctx.userId || null, entry.message_id);
+    if (!result.claimed) return json({ ok: true, duplicate: true });
     const approve = choice === "allow";
-    const result = await this.store.resolvePermission(entry, `perm-${entry.card_id}`, approve ? "\u{1F44D}" : "\u{1F44E}", false, ctx.userId || null);
-    if (!result.claimed) return json({ ok: true, expired: true });
-    if (result.queued) this.wakeOnInbound(link, entry.thread_ts);
     const mentionId = /^[A-Za-z0-9_-]+$/.test(ctx.userId) ? ctx.userId : "someone";
     const verdict = `${approve ? "Approved" : "Denied"} by <@${mentionId}>`;
     await updateMessage(
       this.env.SLACK_BOT_TOKEN,
       entry.chat_jid,
-      entry.card_id,
+      entry.message_id ?? "",
       verdict,
       { blocks: cardTextBlocks(verdict) }
     );
-    console.log(JSON.stringify({
-      event: "perm.callback",
-      choice,
-      link_id: link.link_id,
-      request_id: requestId
-    }));
-    await this.recordInteraction();
+    console.log(JSON.stringify({ event: "perm.callback", choice, link_id: link.link_id, request_id: requestId }));
     return json({ ok: true, handled: "permission_callback", choice });
   }
   async handleControlAction(link, ctx) {
     const action = ctx.value.trim().toLowerCase();
     if (action === "wake" || action === "sleep") {
       await this.handleChatCommand(link, { action }, ctx.channel, ctx.threadTs);
-      await this.recordInteraction();
+      await metricsTouch(this.store, "last_interaction_at");
       return json({ ok: true, handled: "control", action });
     }
-    const mapped = {
-      stop: "/stop",
-      new: "/new",
-      workspaces: "/workspaces",
-      status: "/status"
-    };
+    const mapped = { stop: "/stop", new: "/new", workspaces: "/workspaces", status: "/status" };
     const text = mapped[action];
     if (!text) return json({ ok: true, ignored: "action" });
     const id = `ctl-${ctx.triggerId || ctx.actionTs || `${ctx.messageTs}-${action}`}`;
-    const bot = await this.ensureBot();
-    const seq = await this.store.enqueue(this.queueRow(link, bot?.botId ?? this.env.CONNECTION_ID, {
-      id,
-      senderId: ctx.userId || null,
-      text,
-      ts: Math.floor(Date.now() / 1e3),
-      threadTs: ctx.threadTs,
-      contextId: null
-    }));
-    if (seq !== null) this.wakeOnInbound(link, ctx.threadTs);
-    console.log(JSON.stringify({ event: "chat.command", action, link_id: link.link_id, via: "button" }));
-    await this.recordInteraction();
-    return json({ ok: true, handled: "control_action", action, queued: seq === null ? 0 : 1 });
+    const linkId = link.link_id;
+    const cap = Number(this.env.RATE_LIMIT_PER_MIN) || RATE_LIMIT_PER_MIN;
+    const accepted = await this.store.accept(id, link, cap, slackQueueRow("slack", ctx.channel, { id, senderId: ctx.userId || null, threadTs: ctx.threadTs, text, ts: Math.floor(Date.now() / 1e3), contextId: null }));
+    console.log(JSON.stringify({ event: "chat.command", action, link_id: linkId, via: "button" }));
+    await metricsTouch(this.store, "last_interaction_at");
+    return json({ ok: true, handled: "control_action", action, queued: accepted.queued });
   }
-  permTtlMs() {
-    const parsed = Number(this.env.PERM_TTL_MS);
-    return parsed > 0 ? parsed : PERM_TTL_MS;
-  }
-  coalesceMs() {
-    const parsed = Number(this.env.EDIT_COALESCE_MS);
-    return Number.isFinite(parsed) && parsed >= 0 ? parsed : EDIT_COALESCE_MS;
-  }
-  placeholderTtlMs() {
-    const parsed = Number(this.env.PLACEHOLDER_TTL_MS);
-    return parsed > 0 ? parsed : PLACEHOLDER_TTL_MS;
-  }
+  // ---------- agent feed routes ----------
   async agentUpdates(limit, timeoutSec, offset, presented, signal) {
     if (!presented) return json({ ok: false, error: "unauthorized" }, 401);
-    const read = await this.store.readFeed(
-      await sha256Hex(presented),
-      this.env.LINK_ID ?? "",
-      safeEqual(presented, this.env.BEARER_TOKEN),
-      limit,
-      timeoutSec,
-      offset,
-      signal
-    );
-    if (read.status === 401) return json({ ok: false, error: "unauthorized" }, 401);
-    if (read.status === 499) return new Response(null, { status: 499 });
-    if (read.status === 409) {
+    const hash = await sha256Hex(presented);
+    const primary = this.env.LINK_ID ?? "";
+    const read = await (async () => {
+      const first = await this.store.readFeed(hash, primary, limit, timeoutSec, offset, signal);
+      if (first.kind !== "unauthorized" || !secretEquals(presented, this.env.BEARER_TOKEN)) return first;
+      await this.initialLink();
+      return this.store.readFeed(hash, primary, limit, timeoutSec, offset, signal);
+    })();
+    if (read.kind !== "ok") {
+      if (read.kind === "unauthorized") return json({ ok: false, error: "unauthorized" }, 401);
+      if (read.kind === "aborted") return new Response(null, { status: 499 });
       return agentError(409, 1752041, "A newer poll replaced this one", "Run one poll at a time for each agent");
     }
-    const { rows, cursor } = read;
-    if (!rows.length) return json({ object: "whatsapp_agent_platform", entry: [], next_offset: cursor });
-    const first = rows[0];
-    const fromId = first.sender_id ?? first.chat_jid;
-    const account = first.account || "slack";
+    if (!read.rows.length) {
+      return json({ object: "whatsapp_agent_platform", entry: [], next_offset: read.nextOffset });
+    }
+    const rows = read.rows;
+    const from = rows[0].sender_id ?? rows[0].chat_jid;
     return json({
       object: "whatsapp_agent_platform",
       entry: [
         {
-          id: account,
+          id: rows[0].account,
           changes: [
             {
               field: "messages",
               value: {
                 messaging_product: "whatsapp",
-                contacts: [{ wa_id: `user:${fromId}` }],
+                contacts: [{ wa_id: `user:${from}` }],
                 messages: rows.map((row) => ({
                   from: `user:${row.sender_id ?? row.chat_jid}`,
                   id: row.wa_message_id,
@@ -1466,7 +2536,7 @@ var SlackRelay = class {
           ]
         }
       ],
-      next_offset: cursor
+      next_offset: rows[rows.length - 1].seq
     });
   }
   async agentSend(body, presented) {
@@ -1486,84 +2556,54 @@ var SlackRelay = class {
     if (typeof text !== "string" || !text) {
       return agentError(400, 131009, "Missing or malformed required fields", 'text.body is required when type="text"');
     }
+    if (text.length > 4096) return agentError(400, 100, "text.body");
     const participant = body.to === void 0 ? null : parseUserParticipant(body.to);
     if (body.to !== void 0 && !participant) {
-      return agentError(
-        400,
-        131009,
-        "Missing or malformed required fields",
-        'Invalid participant format; expected "user:<slack user id>"'
-      );
+      return agentError(400, 131009, "Missing or malformed required fields", 'Invalid participant format; expected "user:<slack user id>"');
     }
+    const linkChat = link.chat_jid;
     const replyTo = body.context?.message_id;
-    const quoted = typeof replyTo === "string" ? await this.store.byMessageId(replyTo, linkId) : void 0;
+    const quoted = typeof replyTo === "string" ? await this.store.byMessageId(replyTo, linkId) : null;
     if (typeof replyTo === "string" && !quoted) {
-      return agentError(
-        400,
-        131009,
-        "Missing or malformed required fields",
-        'Field "context.message_id" must be a ts issued to this feed'
-      );
+      return agentError(400, 131009, "Missing or malformed required fields", 'Field "context.message_id" must be a ts issued to this feed');
     }
-    const target = quoted?.chat_jid ?? link.chat_jid;
+    const target = quoted?.chat_jid ?? linkChat;
     if (!target) {
-      return agentError(
-        400,
-        131009,
-        "Missing or malformed required fields",
-        "This link has no chat yet; the user must message the app first"
-      );
+      return agentError(400, 131009, "Missing or malformed required fields", "This link has no chat yet; the user must message the app first");
     }
-    const threadTs = quoted ? quoted.thread_ts : null;
+    const threadTs = quoted?.thread_ts ?? null;
     const permRaw = body.opengitcode_permission?.request_id;
     const permRequestId = typeof permRaw === "string" && permRaw.length > 0 && permRaw.length <= 200 ? permRaw : "";
     const rendered = withAgentMark(waToSlackMrkdwn(text));
     const blocks = permRequestId ? permissionBlocks(rendered, permRequestId) : void 0;
-    const sent = await postMessage(this.env.SLACK_BOT_TOKEN, target, rendered, {
-      threadTs: threadTs ?? void 0,
-      blocks
-    });
+    const bot = await this.ensureBot();
+    const account = bot?.botId ?? "slack";
+    const sent = await postMessage(this.env.SLACK_BOT_TOKEN, target, rendered, { threadTs: threadTs ?? void 0, blocks });
     if (!sent.ok) {
       if (sent.status === 429) {
-        return agentError(503, 131016, "Not accepted for delivery", "rate limited", {
-          "Retry-After": String(Math.max(Math.ceil(sent.retryAfter ?? 3), 1))
-        });
+        return agentError(503, 131016, "Not accepted for delivery", "rate limited", { "Retry-After": String(Math.max(Math.ceil(sent.retryAfter ?? 3), 1)) });
       }
-      return agentError(503, 131016, "Not accepted for delivery", sent.error ?? "slack send failed", {
-        "Retry-After": "3"
-      });
+      return agentError(503, 131016, "Not accepted for delivery", sent.error ?? "slack send failed", { "Retry-After": "3" });
     }
     const rawTs = sent.data?.ts;
     const id = typeof rawTs === "string" && rawTs ? rawTs : `ts-${Date.now()}`;
     if (permRequestId) {
-      try {
-        await this.store.putPermission(
-          linkId,
-          permRequestId,
-          permRequestId,
-          target,
-          id,
-          null,
-          Date.now() + this.permTtlMs(),
-          threadTs
-        );
-      } catch (error) {
-        await updateMessage(
-          this.env.SLACK_BOT_TOKEN,
-          target,
-          id,
-          "Approval unavailable",
-          { blocks: cardTextBlocks("Approval unavailable"), maxRetries: 0 }
-        );
-        throw error;
-      }
+      await this.store.putPermission({
+        linkId,
+        permKey: permRequestId,
+        requestId: permRequestId,
+        chatJid: target,
+        messageId: id,
+        wamid: null,
+        threadTs: threadTs ?? null,
+        expiresAt: Date.now() + this.permTtlMs()
+      });
       console.log(JSON.stringify({ event: "perm.sent", link_id: linkId, request_id: permRequestId }));
     }
-    if (quoted) {
-      await this.closeProgress(linkId, quoted.wa_message_id, target, true);
+    if (typeof replyTo === "string") {
+      await this.progress(linkId, target, null, replyTo);
     } else {
-      const { results } = await this.store.progressForLink(linkId, 6);
-      for (const entry of results) await this.closeProgress(linkId, entry.prompt_id, entry.chat_jid, false);
+      await this.progress(linkId, target, null);
     }
     return json({
       messaging_product: "whatsapp",
@@ -1596,150 +2636,83 @@ var SlackRelay = class {
     if (!row) {
       return agentError(400, 131009, "Missing or malformed required fields", 'Field "message_id" must be a ts issued by this platform');
     }
-    if (body.opengitcode_progress === null) {
-      await this.closeProgress(linkId, messageId, row.chat_jid, true);
+    const clearing = body.opengitcode_progress === null;
+    if (!clearing && !typing) return json({ success: true });
+    const progress = typeof body.opengitcode_progress === "string" ? body.opengitcode_progress.trim().slice(0, 2e3) : "";
+    const clean = progress.replace(/`([^`\n]*)`/g, (_m, inner) => `\`${inner.replace(/__/g, "_")}\``);
+    const frame = clearing ? null : withAgentMark(waToSlackMrkdwn(clean || "Working\u2026"));
+    if (clearing) {
+      await this.progress(linkId, row.chat_jid, null, messageId);
       return json({ success: true });
     }
     if (!typing) return json({ success: true });
-    const progress = typeof body.opengitcode_progress === "string" ? body.opengitcode_progress.trim().slice(0, 2e3) : "";
-    const clean = progress.replace(/`([^`\n]*)`/g, (_m, inner) => `\`${inner.replace(/__/g, "_")}\``);
-    const frame = withAgentMark(waToSlackMrkdwn(clean || "Working\u2026"));
-    const generation = await this.store.stageProgress(row, frame, Date.now(), this.placeholderTtlMs());
-    if (generation !== null) await this.showProgress(linkId, messageId, { frame, generation });
+    if (!await this.progress(linkId, row.chat_jid, frame)) {
+      return agentError(503, 131016, "Not accepted for delivery", "progress update busy", { "Retry-After": "1" });
+    }
     return json({ success: true });
   }
-  async showProgress(linkId, prompt, first) {
-    const key = `progress:${prompt}`;
-    const owner = await this.store.acquireLease(linkId, key, Date.now(), 3e4);
-    if (!owner) return;
-    try {
-      for (let turn = 0; turn < 2; turn++) {
-        let entry = await this.store.placeholder(linkId, prompt);
-        if (!entry?.pending_frame || entry.closed_at || entry.generation <= entry.applied_generation) break;
-        if (entry.message_id) {
-          const delay = (entry.edited_at ?? 0) + this.coalesceMs() - Date.now();
-          if (delay > 0) {
-            await sleep2(delay);
-            entry = await this.store.placeholder(linkId, prompt);
-            if (!entry?.pending_frame || entry.closed_at || entry.generation <= entry.applied_generation) break;
-          }
-        } else if (first && turn === 0) {
-          entry = { ...entry, pending_frame: first.frame, generation: first.generation };
-        }
-        if (!await this.applyProgress(entry, owner)) break;
-      }
-    } finally {
-      await this.store.releaseLease(linkId, key, owner);
-    }
-    if (first) {
-      const latest = await this.store.placeholder(linkId, prompt);
-      if (latest?.pending_frame && latest.generation > latest.applied_generation) {
-        this.ctx.waitUntil(this.showProgress(linkId, prompt).catch(() => {
-        }));
-      }
-    }
-  }
-  async applyProgress(entry, owner) {
-    const frame = entry.pending_frame;
-    const token = this.env.SLACK_BOT_TOKEN;
-    const options = { blocks: progressBlocks(frame), maxRetries: 0 };
-    if (entry.message_id) {
-      if (entry.frame === frame) {
-        await this.store.saveProgress(entry, owner, entry.message_id, Date.now());
-        return true;
-      }
-      const edited = await updateMessage(token, entry.chat_jid, entry.message_id, frame, options);
-      if (edited.ok) {
-        await this.store.saveProgress(entry, owner, entry.message_id, Date.now());
-        return true;
-      }
-      if (edited.error !== "message_not_found") return false;
-    }
-    const posted = await postMessage(token, entry.chat_jid, frame, { ...options, threadTs: entry.thread_ts });
-    const id = posted.data?.ts;
-    if (!posted.ok || typeof id !== "string") return false;
-    const saved = await this.store.saveProgress(entry, owner, id, Date.now()).catch(() => null);
-    if (!saved?.meta.changes) await deleteMessage(token, entry.chat_jid, id, 0);
-    return Boolean(saved?.meta.changes);
-  }
-  async closeProgress(linkId, prompt, chat, wait, expiry) {
-    if (expiry === void 0) await this.store.closeMarker(linkId, prompt, chat, Date.now());
-    const key = `progress:${prompt}`;
-    let owner = null;
-    for (let i = 0; i < (wait ? 6 : 1); i++) {
-      if (i) await sleep2(150 * i);
-      owner = await this.store.acquireLease(linkId, key, Date.now(), 3e4);
-      if (owner) break;
+  /**
+   * One progress bubble per link, guarded by a D1 lease so parallel frames
+   * cannot race into two bubbles. frame=null clears.
+   */
+  async progress(linkId, chat, frame, messageId) {
+    const key = `progress:${linkId}`;
+    let owner = "";
+    for (let attempt = 0; attempt < 35; attempt++) {
+      if (attempt) await wait2(100 * attempt);
+      owner = randomHex(6);
+      if (await this.store.acquireLease(key, owner, PROGRESS_LEASE_MS)) break;
+      owner = "";
     }
     if (!owner) return false;
     try {
-      const current = await this.store.placeholder(linkId, prompt);
-      if (!current?.message_id || expiry !== void 0 && current.expires_at > expiry) return false;
-      const result = await deleteMessage(this.env.SLACK_BOT_TOKEN, current.chat_jid, current.message_id, 0);
-      if (!result.ok && result.error !== "message_not_found") return false;
-      return (await this.store.clearProgress(current, owner)).meta.changes > 0;
-    } finally {
-      await this.store.releaseLease(linkId, key, owner);
-    }
-  }
-  async catchup() {
-    const now = Date.now();
-    const owner = await this.store.acquireLease("", "sweep", now, 9e4);
-    if (!owner) return json({ ok: true, busy: true, trimmed: 0, placeholders_expired: 0, perm_expired: 0, binds_expired: 0 });
-    try {
-      const [trimmed] = await this.store.prune(now);
-      const { bindsExpired, pending } = await this.store.maintenance(now);
-      const { results: permissions } = await this.store.expiredPermissions(now, 3);
-      const links = permissions.length ? await this.links() : [];
-      let checks = 40 - pending.length * 3;
-      let permExpired = 0;
-      let placeholdersExpired = 0;
-      for (const entry of permissions) {
-        if (Date.now() - now >= 16e3) break;
-        checks -= 5;
-        const result = await this.store.resolvePermission(entry, `perm-timeout-${entry.card_id}`, "\u{1F44E}", true);
-        if (!result.claimed) continue;
-        const link = links.find((row) => row.link_id === entry.link_id && row.chat_jid === entry.chat_jid);
-        if (link && result.queued) this.wakeOnInbound(link, entry.thread_ts, 0);
-        await updateMessage(
-          this.env.SLACK_BOT_TOKEN,
-          entry.chat_jid,
-          entry.card_id,
-          "Expired",
-          { blocks: cardTextBlocks("Expired"), maxRetries: 0 }
-        );
-        permExpired++;
-      }
-      const { results: placeholders } = await this.store.expiredProgress(now, Math.min(10, Math.floor(checks / 5)));
-      for (const entry of placeholders) {
-        if (Date.now() - now >= 16e3) break;
-        if (await this.closeProgress(entry.link_id, entry.prompt_id, entry.chat_jid, false, now)) placeholdersExpired++;
-      }
-      for (const { link_id: id, chat_jid: chat, auto_wake: autoWake, attempts, thread_ts: thread } of pending) {
-        if (Date.now() - now >= 16e3) break;
-        if (autoWake && attempts < 3) {
-          if (await this.store.attemptRetry(id, chat, Date.now())) await this.autoWake(id, chat, thread, 0);
-          continue;
+      const existing = await this.store.getPlaceholder(linkId, "");
+      const now = Date.now();
+      if (existing?.closed_at && now - existing.closed_at < PLACEHOLDER_QUIET_MS) return true;
+      if (frame === null) {
+        if (existing?.message_id) {
+          const removed = await deleteMessage(this.env.SLACK_BOT_TOKEN, existing.chat_jid, existing.message_id);
+          if (!removed.ok && removed.error !== "message_not_found") return false;
         }
-        const claimed = await this.store.claimNotice(id, chat, Date.now());
-        if (!claimed.length) continue;
-        const text = autoWake ? "The workspace didn't come up. Reply !wake or check the dashboard." : "OpenCode isn't running. Reply !wake to start it, or open the dashboard.";
-        const sent = await this.sendText(chat, text, thread, true, 0);
-        await this.store.finishNotice(id, claimed, sent.ok);
+        const closedAt = Date.now();
+        return this.store.setProgress(linkId, owner, chat, null, "", closedAt);
       }
-      return json({
-        ok: true,
-        trimmed: trimmed.meta.changes,
-        placeholders_expired: placeholdersExpired,
-        perm_expired: permExpired,
-        binds_expired: bindsExpired
-      });
+      const ttl = Number(this.env.PLACEHOLDER_TTL_MS) || PLACEHOLDER_TTL_MS;
+      const nextFrame = frame;
+      const save = (id) => {
+        const at = Date.now();
+        return this.store.setProgress(linkId, owner, chat, id, nextFrame, at);
+      };
+      if (existing?.message_id) {
+        if (existing.last_text === frame) {
+          if (now - existing.last_edit_at >= Math.min(6e4, ttl / 2)) await save(existing.message_id);
+          return true;
+        }
+        const coalesceWait = existing.last_edit_at + this.coalesceMs() - now;
+        if (coalesceWait > 0) await wait2(coalesceWait);
+        const current = await this.store.getPlaceholder(linkId, "");
+        if (!current || current.message_id !== existing.message_id) return true;
+        const edited = await updateMessage(this.env.SLACK_BOT_TOKEN, current.chat_jid, current.message_id, frame, { blocks: progressBlocks(frame) });
+        if (edited.ok) {
+          return await save(current.message_id);
+        }
+        if (edited.error !== "message_not_found") {
+          console.log(JSON.stringify({ event: "progress.edit_failed", link_id: linkId, error: edited.error ?? null }));
+          return false;
+        }
+        await deleteMessage(this.env.SLACK_BOT_TOKEN, current.chat_jid, current.message_id);
+      }
+      const posted = await postMessage(this.env.SLACK_BOT_TOKEN, chat, frame, { threadTs: void 0, blocks: progressBlocks(frame) });
+      const createdTs = posted.data?.ts;
+      if (!posted.ok || typeof createdTs !== "string") return false;
+      return await save(createdTs);
     } finally {
-      await this.store.releaseLease("", "sweep", owner);
+      await this.store.releaseLease(key, owner);
     }
   }
+  // ---------- management ----------
   health() {
-    return Response.json({
+    return json({
       ok: true,
       relay: "slack",
       commands: ["!wake", "!sleep", "!autowake on|off", "!link"],
@@ -1752,10 +2725,12 @@ var SlackRelay = class {
       await this.initialLink();
       links = await this.links();
     }
-    const [identity, metrics, counts] = await Promise.all([this.ensureBot(true), this.store.metrics(), this.store.counts()]);
+    const identity = await this.ensureBot();
+    const m = await metricsGet(this.store);
+    const eventIdentity = await eventIdentityGet(this.store);
     const now = Date.now();
-    const iso = /* @__PURE__ */ __name((at) => at ? new Date(at).toISOString() : null, "iso");
-    const lastPoll = links.reduce((last, link) => Math.max(last, link.last_poll_at ?? 0), 0);
+    let queueDepth = 0;
+    for (const link of links) queueDepth += (await this.store.queueAfter(link.link_id, 0, 1)).length;
     return json({
       ok: true,
       relay: "slack",
@@ -1763,47 +2738,58 @@ var SlackRelay = class {
       bot: identity?.username ? `@${identity.username}` : null,
       bot_id: identity?.botId ?? null,
       bot_user_id: identity?.userId ?? null,
-      team_id: identity?.teamId || metrics?.team_id || null,
+      team_id: identity?.teamId ?? eventIdentity.teamId ?? null,
       team_name: identity?.teamName ?? null,
       team_url: identity?.teamUrl ?? null,
-      app_id: metrics?.app_id ?? null,
-      signature_failures: metrics?.signature_failures ?? 0,
-      url_verifications: metrics?.url_verifications ?? 0,
-      last_event_at: iso(metrics?.last_event_at),
-      last_verification_at: iso(metrics?.last_verification_at),
-      last_interaction_at: iso(metrics?.last_interaction_at),
-      last_signature_failure_at: iso(metrics?.last_signature_failure_at),
-      queue_depth: counts?.queued ?? 0,
-      placeholder_count: counts?.placeholders ?? 0,
-      last_poll_at: lastPoll || null,
+      app_id: eventIdentity.appId ?? null,
+      signature_failures: m.signature_failures ?? 0,
+      url_verifications: m.url_verifications ?? 0,
+      last_event_at: m.last_event_at ?? null,
+      last_verification_at: m.last_verification_at ?? null,
+      last_interaction_at: m.last_interaction_at ?? null,
+      last_signature_failure_at: m.last_signature_failure_at ?? null,
+      queue_depth: queueDepth,
+      placeholder_count: 0,
+      last_poll_at: null,
       links: links.map((link) => ({
         link_id: link.link_id,
         chat_jid: link.chat_jid,
         auto_wake: Boolean(link.auto_wake),
-        bind_pending: Boolean(link.bind_pending) && !link.chat_jid && (link.bind_expires_at ?? 0) > now,
-        bind_unconfirmed: Boolean(link.bind_pending && link.chat_jid),
-        bind_expires_at: link.bind_expires_at,
-        workspace_id: link.workspace_id
+        bind_pending: Boolean(link.bind_pending === 1 && !link.chat_jid && (link.bind_expires_at ?? 0) > Date.now()),
+        bind_unconfirmed: Boolean(link.bind_pending === 1 && link.chat_jid),
+        bind_expires_at: link.bind_expires_at ?? null,
+        workspace_id: link.workspace_id ?? null
       }))
     });
   }
   async send(text, to) {
-    const chat = to ?? (await this.primaryLink())?.chat_jid;
+    const chat = to ?? (await this.primaryLink())?.chat_jid ?? null;
     if (!chat) return json({ ok: false, error: "no linked chat" }, 404);
     const rendered = waToSlackMrkdwn(text);
     const sent = await postMessage(this.env.SLACK_BOT_TOKEN, chat, rendered);
     return sent.ok ? json({ ok: true, jid: chat, messageId: sent.data?.ts, text: rendered }) : json({ ok: false, error: sent.error ?? "send failed" }, sent.status || 503);
   }
   async respond(text) {
-    const chat = (await this.primaryLink())?.chat_jid;
+    const chat = (await this.primaryLink())?.chat_jid ?? null;
     if (!chat) return json({ ok: false, error: "no inbound message to reply to" }, 404);
     return this.send(text ?? "Received.", chat);
   }
   async messagesList(after = 0) {
     const primary = await this.primaryLink();
-    const rows = primary ? (await this.store.after(primary.link_id, Number.isFinite(after) ? after : 0, 100)).results : [];
-    const messages = rows.map(({ seq, account, wa_message_id, chat_jid, sender_id, thread_ts, text, message_ts, context_id }) => ({ seq, account, wa_message_id, chat_jid, sender_id, thread_ts, text, message_ts, context_id }));
-    return json({ ok: true, connection: "open", messages });
+    const rows = primary ? await this.store.queueAfter(primary.link_id, after, 100) : [];
+    return json({
+      ok: true,
+      connection: "open",
+      messages: rows.map(({ seq, account, wa_message_id, chat_jid, text, message_ts, context_id }) => ({
+        seq,
+        account,
+        wa_message_id,
+        chat_jid,
+        text,
+        message_ts,
+        context_id
+      }))
+    });
   }
   async reset() {
     await this.store.reset();
@@ -1816,7 +2802,7 @@ var SlackRelay = class {
     }
     const list = body?.links;
     if (!Array.isArray(list)) return json({ ok: false, error: "links[] is required" }, 400);
-    const next = /* @__PURE__ */ new Map();
+    const next = [];
     for (const raw of list) {
       const row = raw;
       const id = typeof row?.link_id === "string" ? row.link_id.trim().slice(0, 64) : "";
@@ -1824,51 +2810,50 @@ var SlackRelay = class {
       if (!id || !/^[0-9a-f]{64}$/.test(hash)) {
         return json({ ok: false, error: "each link needs link_id and a sha-256 bearer_hash" }, 400);
       }
-      const bindPending = row?.bind_pending === true;
-      next.set(id, {
+      next.push({
         link_id: id,
         feed_id: typeof row?.feed_id === "string" ? row.feed_id : "",
         bearer_hash: hash,
         chat_jid: typeof row?.chat_jid === "string" && row.chat_jid ? row.chat_jid : null,
         auto_wake: row?.auto_wake === false ? 0 : 1,
         workspace_id: typeof row?.workspace_id === "string" && row.workspace_id ? row.workspace_id : null,
-        bind_pending: bindPending ? 1 : 0,
-        bind_expires_at: typeof row?.bind_expires_at === "number" ? row.bind_expires_at : bindPending ? Date.now() + BIND_WINDOW_MS : null
+        bind_pending: row?.bind_pending === true ? 1 : 0,
+        bind_expires_at: typeof row?.bind_expires_at === "number" ? row.bind_expires_at : null
       });
     }
-    const previous = await this.links();
-    const current = await this.store.syncLinks(version, [...next.values()], true);
+    const previousLinks = await this.links();
+    const current = await this.store.syncLinks(version, next);
     if (version < current) return json({ ok: true, applied: false, stale: true, version: current });
-    for (const prior of previous) {
-      const link = next.get(prior.link_id);
-      if (!prior.bind_pending || !link?.auto_wake || link.bind_pending || !link.chat_jid || link.chat_jid !== prior.chat_jid) continue;
-      const queued = await this.store.firstPending(link.link_id, link.chat_jid);
-      if (queued) this.wakeOnInbound({ ...prior, ...link }, queued.thread_ts);
+    const prevById = new Map(previousLinks.map((l) => [l.link_id, l]));
+    for (const link of next) {
+      const prev = prevById.get(link.link_id);
+      const confirmed = prev?.bind_pending === 1 && prev.chat_jid !== null && link.bind_pending === 0 && link.chat_jid === prev.chat_jid;
+      if (confirmed) {
+        const linkRow = await this.store.getLink(link.link_id);
+        if (linkRow) this.wakeOnInbound(linkRow);
+      }
     }
-    return json({ ok: true, applied: true, version, links: next.size });
+    return json({ ok: true, applied: true, version, links: next.length });
   }
   async bind(operationId, workspaceName, _repoName, linkId, _connectionId) {
     const primary = await this.primaryLink();
     const target = linkId ?? primary?.link_id;
     if (!target) return json({ ok: false, error: "no link" }, 404);
-    const now = Date.now();
-    const bound = await this.store.bind(target, operationId || null, now);
+    const bound = await this.store.bind(target, operationId || null);
     if (!bound) {
-      const current = (await this.links()).find((link) => link.link_id === target);
+      const current = (await this.links()).find((link2) => link2.link_id === target);
       return current ? json({ ok: true, operation_id: operationId }) : json({ ok: false, error: "no link" }, 404);
     }
-    const chat = bound.chat_jid;
-    if (chat && workspaceName) {
-      await this.sendControlCard(
-        chat,
-        `Bound to workspace "${workspaceName.replace(/[\r\n]+/g, " ").slice(0, 80)}". Send a prompt to begin.`
-      );
+    const link = await this.store.getLink(target);
+    if (link?.chat_jid && workspaceName) {
+      await this.sendControlCard(link.chat_jid, `Bound to workspace "${workspaceName.replace(/[\r\n]+/g, " ").slice(0, 80)}". Send a prompt to begin.`);
     }
     return json({ ok: true, operation_id: operationId, boundAt: bound.bound_at, bindCursor: bound.bind_cursor, connection: "open" });
   }
   async groupCreate(body) {
-    const id = typeof body?.link_id === "string" ? body.link_id.trim().slice(0, 64) : "";
-    const chat = (id ? (await this.links()).find((link) => link.link_id === id) : await this.primaryLink())?.chat_jid;
+    const linkId = typeof body?.link_id === "string" && body.link_id.trim() ? body.link_id.trim().slice(0, 64) : (await this.primaryLink())?.link_id;
+    const link = linkId ? (await this.links()).find((entry) => entry.link_id === linkId) ?? null : await this.primaryLink();
+    const chat = link?.chat_jid;
     if (!chat) return json({ ok: false, error: "no chat yet; the user must message the app first" }, 404);
     return json({ ok: true, jid: chat, name: chat, created: false });
   }
@@ -1882,36 +2867,98 @@ var SlackRelay = class {
     const result = await edgePower(this.env, action, crypto.randomUUID(), primary?.link_id);
     return json(result.body, result.status);
   }
+  /** Cron sweep — one lease across the connection so overlapping sweeps cannot double-send notices. */
+  async catchup() {
+    const now = Date.now();
+    const owner = randomHex(6);
+    if (!await this.store.acquireLease("sweep", owner, 9e4, now)) {
+      return json({ ok: true, busy: true, trimmed: 0, perm_expired: 0, placeholders_expired: 0, binds_expired: 0 });
+    }
+    try {
+      const trimmed = await this.store.prune(now);
+      const { bindsExpired, pending } = await this.store.maintenance(owner, now);
+      let permExpired = 0;
+      let placeholdersExpired = 0;
+      for (const entry of await this.store.expiredPermissions(now, 3)) {
+        if (Date.now() - now >= SWEEP_BUDGET_MS) break;
+        const result = await this.store.resolvePermission(entry, `perm-timeout-${entry.perm_key}`, "\u{1F44E}", true, null, entry.message_id);
+        if (!result.claimed) continue;
+        if (result.queued) await this.wakePermission(entry);
+        await updateMessage(this.env.SLACK_BOT_TOKEN, entry.chat_jid, entry.message_id, "Expired", { blocks: cardTextBlocks("Expired") });
+        permExpired++;
+      }
+      for (const entry of await this.store.expiredProgress(now, 3, Number(this.env.PLACEHOLDER_TTL_MS) || PLACEHOLDER_TTL_MS)) {
+        if (Date.now() - now >= SWEEP_BUDGET_MS) break;
+        if (await this.progress(entry.link_id, entry.chat_jid, null, void 0)) placeholdersExpired++;
+      }
+      for (const { link_id: linkId, chat_jid: chat, auto_wake: autoWake, attempts } of pending) {
+        if (Date.now() - now >= SWEEP_BUDGET_MS) break;
+        if (autoWake && attempts < WAKE_MAX_ATTEMPTS) {
+          if (await this.store.attemptRetry(linkId, chat, now)) await this.autoWake(linkId, chat, 0);
+        } else {
+          const claimed = await this.store.claimNotice(linkId, chat, owner, now);
+          if (!claimed.length) continue;
+          const notice = autoWake ? "The workspace didn't come up. Reply !wake or check the dashboard." : "OpenCode isn't running. Reply !wake to start it, or open the dashboard.";
+          const sent = await postMessage(this.env.SLACK_BOT_TOKEN, chat, notice);
+          await this.store.finishNotice(linkId, claimed, sent.ok, owner);
+        }
+      }
+      return json({ ok: true, trimmed, perm_expired: permExpired, placeholders_expired: placeholdersExpired, binds_expired: bindsExpired });
+    } finally {
+      await this.store.releaseLease("sweep", owner);
+    }
+  }
+  async wakePermission(entry) {
+    const link = await this.store.getLink(entry.link_id);
+    if (link && link.chat_jid === entry.chat_jid) this.wakeOnInbound(link);
+  }
+  async sendText(channel, text, threadTs) {
+    await postMessage(this.env.SLACK_BOT_TOKEN, channel, withAgentMark(waToSlackMrkdwn(text)), { threadTs: threadTs ?? void 0 });
+  }
+  async sendControlCard(channel, text, threadTs) {
+    const rendered = withAgentMark(waToSlackMrkdwn(text));
+    await postMessage(this.env.SLACK_BOT_TOKEN, channel, rendered, { threadTs: threadTs ?? void 0, blocks: controlBlocks(rendered) });
+  }
+  async recordSignatureFailure(route) {
+    await metricsTouch(this.store, "signature_failures", true);
+    await metricsTouch(this.store, "last_signature_failure_at");
+  }
+  async recordVerification(route) {
+    await metricsTouch(this.store, "url_verifications", true);
+  }
 };
+var slack_session_default = SlackRelay;
 
-// ../../../workspaces/.opencode-persistent/opencode/worktree/d8a9ba/do-free-relays/relay/slack/src/index.ts
+// src/index.ts
 var FEED_ROUTES = /* @__PURE__ */ new Set(["/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses"]);
 function presentedBearer(url, req) {
   const header = req.headers.get("authorization");
   if (header?.startsWith("Bearer ")) return header.slice("Bearer ".length).trim() || null;
   return url.searchParams.get("s");
 }
-__name(presentedBearer, "presentedBearer");
-function secretEquals(a, b) {
-  if (!a || !b || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-__name(secretEquals, "secretEquals");
 function authorized(url, req, env) {
-  const presented = presentedBearer(url, req);
-  return Boolean(presented) && (secretEquals(presented, env.BEARER_TOKEN) || Boolean(env.CONNECTION_TOKEN) && secretEquals(presented, env.CONNECTION_TOKEN));
+  return secretEquals(presentedBearer(url, req), env.BEARER_TOKEN);
 }
-__name(authorized, "authorized");
 function json2(data, status = 200) {
   return Response.json(data, { status });
 }
-__name(json2, "json");
+function agentError2(status, code, message, details, headers) {
+  return Response.json(
+    {
+      error: {
+        message: `(#${code}) ${message}`,
+        type: "OAuthException",
+        code,
+        ...details ? { error_data: { messaging_product: "whatsapp", details } } : {},
+        fbtrace_id: "sl-relay"
+      }
+    },
+    { status, headers }
+  );
+}
 function hex(buf) {
   return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
 }
-__name(hex, "hex");
 async function verifySlackSignature(req, rawBody, secret) {
   if (!secret) return false;
   const ts = req.headers.get("x-slack-request-timestamp") ?? "";
@@ -1928,42 +2975,17 @@ async function verifySlackSignature(req, rawBody, secret) {
   const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`v0:${ts}:${rawBody}`));
   return secretEquals(`v0=${hex(mac)}`, sig);
 }
-__name(verifySlackSignature, "verifySlackSignature");
-function agentError2(status, code, message, details, headers) {
-  return Response.json(
-    {
-      error: {
-        message: `(#${code}) ${message}`,
-        type: "OAuthException",
-        code,
-        ...details ? { error_data: { messaging_product: "whatsapp", details } } : {},
-        fbtrace_id: "sl-relay"
-      }
-    },
-    { status, headers }
-  );
+async function jsonBody(req) {
+  return await req.json().catch(() => null);
 }
-__name(agentError2, "agentError");
-async function objectBody(req) {
-  const value = await req.json().catch(() => null);
-  return value && typeof value === "object" && !Array.isArray(value) ? value : null;
-}
-__name(objectBody, "objectBody");
-async function verifyAndEcho(relay, payload, route) {
-  if (payload.type !== "url_verification") return null;
-  if (typeof payload.challenge !== "string") return json2({ ok: false, error: "invalid challenge" }, 400);
-  await relay.recordVerification(route);
-  return json2({ challenge: payload.challenge });
-}
-__name(verifyAndEcho, "verifyAndEcho");
 var index_default = {
   async fetch(req, env, ctx) {
     try {
       const url = new URL(req.url);
-      const relay = new SlackRelay(env, ctx);
+      const relay = new slack_session_default(env, ctx);
       if (url.pathname === "/internal/sweep") {
         if (req.method !== "POST") return json2({ ok: false, error: "POST only" }, 405);
-        if (!sweepAuthorized(req, env.SWEEP_SECRET)) return json2({ ok: false, error: "unauthorized" }, 401);
+        if (!authorizeSweep(req, env)) return json2({ ok: false, error: "unauthorized" }, 401);
         ctx.waitUntil(relay.catchup().catch(() => console.warn(JSON.stringify({ event: "sweep.failed" }))));
         return json2({ ok: true }, 202);
       }
@@ -1972,11 +2994,10 @@ var index_default = {
         if (req.method !== "POST") return json2({ ok: false, error: "POST only" }, 405);
         const raw = await req.text();
         if (!await verifySlackSignature(req, raw, env.SLACK_SIGNING_SECRET)) {
-          await relay.recordSignatureFailure(route).catch(() => {
-          });
+          await relay.recordSignatureFailure(route);
           return json2({ ok: false, error: "unauthorized" }, 401);
         }
-        if (route === "webhook") {
+        if (url.pathname === "/webhook") {
           let body;
           try {
             const parsed = JSON.parse(raw);
@@ -1985,13 +3006,16 @@ var index_default = {
           } catch {
             return json2({ ok: false, error: "bad json" }, 400);
           }
-          const verification2 = await verifyAndEcho(relay, body, route);
-          if (verification2) return verification2;
+          if (body.type === "url_verification") {
+            if (typeof body.challenge !== "string") return json2({ ok: false, error: "invalid challenge" }, 400);
+            await relay.recordVerification(route);
+            return json2({ challenge: body.challenge });
+          }
           return await relay.ingest(body);
         }
-        const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
         let payload;
         try {
+          const contentType = (req.headers.get("content-type") ?? "").toLowerCase();
           if (contentType.includes("application/json") || raw.trimStart().startsWith("{")) {
             const parsed = JSON.parse(raw);
             if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("bad payload");
@@ -2006,8 +3030,11 @@ var index_default = {
         } catch {
           return json2({ ok: false, error: "bad payload" }, 400);
         }
-        const verification = await verifyAndEcho(relay, payload, route);
-        if (verification) return verification;
+        if (payload.type === "url_verification") {
+          if (typeof payload.challenge !== "string") return json2({ ok: false, error: "invalid challenge" }, 400);
+          await relay.recordVerification(route);
+          return json2({ challenge: payload.challenge });
+        }
         return await relay.handleInteractivity(payload);
       }
       if (!FEED_ROUTES.has(url.pathname) && !authorized(url, req, env)) {
@@ -2032,10 +3059,12 @@ var index_default = {
           return json2({ ok: true, idle: true });
         case "/catchup":
           return await relay.catchup();
+        case "/register-webhook":
+          return json2({ ok: false, error: "not implemented" }, 501);
         case "/inject": {
           if (env.ALLOW_INJECT !== "1") return json2({ ok: false, error: "not found" }, 404);
           if (req.method !== "POST") return json2({ ok: false, error: "POST only" }, 405);
-          return await relay.ingest(await objectBody(req));
+          return await relay.ingest(await jsonBody(req));
         }
         case "/wake":
         case "/sleep": {
@@ -2049,38 +3078,44 @@ var index_default = {
           }
           const limit = Number(url.searchParams.get("limit") ?? 50);
           const timeout = Number(url.searchParams.get("timeout") ?? 15);
-          return await relay.agentUpdates(limit, timeout, offsetRaw === null ? null : Number(offsetRaw), presentedBearer(url, req), req.signal);
+          return await relay.agentUpdates(
+            limit,
+            timeout,
+            offsetRaw === null || offsetRaw === "" ? null : Number(offsetRaw),
+            presentedBearer(url, req),
+            req.signal
+          );
         }
         case "/agent/v1/messages":
           if (req.method !== "POST") {
             return agentError2(400, 131009, "Missing or malformed required fields", "POST /agent/v1/messages requires a JSON body");
           }
-          return await relay.agentSend(await objectBody(req), presentedBearer(url, req));
+          return await relay.agentSend(await jsonBody(req), presentedBearer(url, req));
         case "/agent/v1/statuses":
           if (req.method !== "POST") {
             return agentError2(400, 131009, "Missing or malformed required fields", "POST /agent/v1/statuses requires a JSON body");
           }
-          return await relay.agentStatus(await objectBody(req), presentedBearer(url, req));
+          return await relay.agentStatus(await jsonBody(req), presentedBearer(url, req));
         case "/links/sync":
           if (req.method !== "POST") return json2({ ok: false, error: "POST only" }, 405);
-          return await relay.linksSync(await objectBody(req));
+          return await relay.linksSync(await jsonBody(req));
         case "/agent/v1/bind": {
           if (req.method !== "POST") return json2({ ok: false, error: "POST only" }, 405);
-          const body = await objectBody(req);
+          const body = await jsonBody(req);
           return await relay.bind(
             typeof body?.operation_id === "string" ? body.operation_id : void 0,
             typeof body?.workspace_name === "string" ? body.workspace_name : void 0,
-            typeof body?.repo_full_name === "string" ? body.repo_full_name : void 0,
+            void 0,
             typeof body?.link_id === "string" ? body.link_id : void 0,
-            typeof body?.connection_id === "string" ? body.connection_id : void 0
+            void 0
           );
         }
         case "/group-create":
           if (req.method !== "POST") return json2({ ok: false, error: "POST only" }, 405);
-          return await relay.groupCreate(await objectBody(req));
+          return await relay.groupCreate(await jsonBody(req));
         case "/group-rename":
           if (req.method !== "POST") return json2({ ok: false, error: "POST only" }, 405);
-          return await relay.groupRename(await objectBody(req));
+          return await relay.groupRename(await jsonBody(req));
         case "/pair":
         case "/link":
         case "/paircode":
@@ -2110,8 +3145,8 @@ var index_default = {
             ]
           }, 404);
       }
-    } catch {
-      console.error(JSON.stringify({ event: "slack.request_failed" }));
+    } catch (e) {
+      console.error(JSON.stringify({ event: "slack.request_failed", error: String(e), stack: String(e.stack)?.slice(0, 500) }));
       return json2({ ok: false, phase: "worker-fetch", error: "relay request failed" }, 500);
     }
   }
@@ -2119,4 +3154,3 @@ var index_default = {
 export {
   index_default as default
 };
-//# sourceMappingURL=index.js.map
