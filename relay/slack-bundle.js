@@ -1922,6 +1922,39 @@ async function deleteMessage(token, channel, ts) {
   return callSlack(token, "chat.delete", { channel, ts });
 }
 
+// src/media.ts
+var MAX_BYTES = 20 * 1024 * 1024;
+function asFiles(value) {
+  if (Array.isArray(value)) return value.filter((f) => Boolean(f) && typeof f === "object");
+  if (value && typeof value === "object") return [value];
+  return [];
+}
+function slackMedia(files, maxBytes = MAX_BYTES) {
+  const list = asFiles(files);
+  if (!list.length) return { mediaMime: null, mediaName: null, mediaMeta: null, mediaVoice: false, lines: [] };
+  const first = list[0];
+  const lines = [];
+  const name = first.name ?? first.title ?? null;
+  const mime = first.mimetype ?? "application/octet-stream";
+  const size = typeof first.size === "number" ? first.size : null;
+  if (first.mode === "external") lines.push("attachment unavailable: external file");
+  else if (size !== null && size > maxBytes) lines.push("attachment too large");
+  else if (!first.id) lines.push("attachment unavailable: missing file id");
+  const degraded = lines.length > 0;
+  for (const extra of list.slice(1)) {
+    const extraName = extra.name ?? extra.title ?? "file";
+    const extraMime = extra.mimetype ?? "application/octet-stream";
+    lines.push(`[${extraName} ${extraMime}]`);
+  }
+  return {
+    mediaMime: degraded ? null : mime,
+    mediaName: degraded ? null : name,
+    mediaMeta: degraded ? null : JSON.stringify({ file_id: first.id, mode: first.mode ?? null, file_access: first.file_access ?? null }),
+    mediaVoice: false,
+    lines
+  };
+}
+
 // src/render.ts
 var escapeSlack = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 function waToSlackMrkdwn(md) {
@@ -2151,7 +2184,11 @@ function slackQueueRow(account, chat, row) {
     messageTs: row.ts,
     senderId: row.senderId ?? null,
     threadTs: row.threadTs ?? null,
-    contextId: row.contextId ?? null
+    contextId: row.contextId ?? null,
+    mediaMime: row.mediaMime ?? null,
+    mediaName: row.mediaName ?? null,
+    mediaMeta: row.mediaMeta ?? null,
+    mediaVoice: row.mediaVoice ? 1 : 0
   };
 }
 var SlackRelay = class {
@@ -2227,7 +2264,7 @@ var SlackRelay = class {
       return json({ ok: true, ignored: "event_type" });
     }
     const subtype = typeof ev.subtype === "string" ? ev.subtype : "";
-    if (subtype && subtype !== "thread_broadcast") {
+    if (subtype && subtype !== "thread_broadcast" && subtype !== "file_share") {
       if (!await this.store.claimSeen(eventId)) return duplicate();
       return json({ ok: true, ignored: "subtype" });
     }
@@ -2248,12 +2285,13 @@ var SlackRelay = class {
     const channel = typeof ev.channel === "string" ? ev.channel : "";
     const ts = typeof ev.ts === "string" ? ev.ts : "";
     const rawText = typeof ev.text === "string" ? ev.text : "";
-    if (!channel || !ts || !rawText) {
+    const files = Array.isArray(ev.files) ? ev.files : ev.files ? [ev.files] : [];
+    if (!channel || !ts || !rawText && !files.length) {
       if (!await this.store.claimSeen(eventId)) return duplicate();
       return json({ ok: true, ignored: "missing_fields" });
     }
     const isDm = ev.channel_type === "im" || isDmChannel(channel);
-    if (type === "message" && !isDm && subtype !== "thread_broadcast") {
+    if (type === "message" && !isDm && subtype !== "thread_broadcast" && !(subtype === "file_share" && ev.thread_ts)) {
       if (!await this.store.claimSeen(eventId)) return duplicate();
       return json({ ok: true, ignored: "channel_message" });
     }
@@ -2262,7 +2300,7 @@ var SlackRelay = class {
       text = text.replace(new RegExp(`<@${bot.userId}(?:\\|[^>]+)?>`, "g"), " ");
     }
     text = text.trim();
-    if (!text) {
+    if (!text && !files.length) {
       if (!await this.store.claimSeen(eventId)) return duplicate();
       return json({ ok: true, ignored: "empty_text" });
     }
@@ -2302,8 +2340,23 @@ var SlackRelay = class {
         return json({ ok: true, dropped: "not_allowlisted" });
       }
     }
+    const media = slackMedia(files);
+    let prompt = text;
+    if (!prompt) {
+      if (media.mediaMime) prompt = `[${media.mediaName ?? "file"} ${media.mediaMime}]`;
+      else if (media.lines.length) prompt = media.lines.join("\n");
+      else {
+        if (!await this.store.claimSeen(eventId)) return duplicate();
+        return json({ ok: true, ignored: "empty_text" });
+      }
+    } else if (media.lines.length) {
+      prompt = [prompt, ...media.lines].join("\n");
+    }
+    if (media.mediaMime === null && files.length) {
+      await this.sendText(channel, "Couldn't attach that file \u2014 please re-upload it.", threadTs);
+    }
     const account = bot.botId;
-    const command = parseSlackCommand(text);
+    const command = parseSlackCommand(prompt);
     const nonQueueable = Boolean(command && (command.action !== "passthrough" || command.text === "/status"));
     const cap = Number(this.env.RATE_LIMIT_PER_MIN) || RATE_LIMIT_PER_MIN;
     const team = teamId ? { key: `team:${teamId}`, cap: Number(this.env.TEAM_RATE_LIMIT_PER_MIN) || TEAM_RATE_LIMIT_PER_MIN } : void 0;
@@ -2311,9 +2364,13 @@ var SlackRelay = class {
       id: ts,
       senderId: userId,
       threadTs,
-      text: command ? command.text : text,
+      text: command ? command.text : prompt,
       ts: Math.floor(Number(ts) || Date.now() / 1e3),
-      contextId: null
+      contextId: null,
+      mediaMime: media.mediaMime,
+      mediaName: media.mediaName,
+      mediaMeta: media.mediaMeta,
+      mediaVoice: false
     });
     const accepted = await this.store.accept(eventId, link, cap, row, team);
     if (captured) {
@@ -2528,6 +2585,7 @@ var SlackRelay = class {
                   timestamp: String(row.message_ts),
                   type: "text",
                   text: { body: row.text },
+                  ...row.media_mime ? { media: { mime: row.media_mime, name: row.media_name, voice: row.media_voice === 1 } } : {},
                   ...row.context_id ? { context: { id: row.context_id } } : {}
                 })),
                 statuses: []
@@ -2538,6 +2596,55 @@ var SlackRelay = class {
       ],
       next_offset: rows[rows.length - 1].seq
     });
+  }
+  async agentMedia(mediaId, presented) {
+    if (!presented || !secretEquals(presented, this.env.BEARER_TOKEN)) {
+      return json({ ok: false, error: "unauthorized" }, 401);
+    }
+    const row = await this.store.queueMedia(this.env.LINK_ID ?? "", mediaId);
+    if (!row) return agentError(404, 131009, "Not found", "No media for that message");
+    let meta;
+    try {
+      meta = JSON.parse(row.media_meta ?? "{}");
+    } catch {
+      return agentError(503, 131009, "attachment unavailable", "corrupt media metadata");
+    }
+    if (!meta.file_id) return agentError(404, 131009, "Not found", "No media id for that message");
+    if (meta.mode === "external") return agentError(503, 131009, "attachment unavailable", "external file");
+    const info = await callSlack(this.env.SLACK_BOT_TOKEN, "files.info", { file: meta.file_id });
+    if (!info.ok) return agentError(503, 131009, "attachment unavailable", info.error ?? "files.info failed");
+    const file = info.data?.files?.[0];
+    const url = typeof file?.url_private_download === "string" ? file.url_private_download : typeof file?.url_private === "string" ? file.url_private : "";
+    if (!url) return agentError(503, 131009, "attachment unavailable", "no download url");
+    let parsed;
+    try {
+      parsed = new URL(url);
+    } catch {
+      return agentError(503, 131009, "attachment unavailable", "bad download url");
+    }
+    if (parsed.hostname !== "files.slack.com") return agentError(503, 131009, "attachment unavailable", "unexpected download host");
+    const mime = typeof file?.mimetype === "string" ? file.mimetype : row.media_mime ?? "application/octet-stream";
+    let current = url;
+    const headers = { authorization: `Bearer ${this.env.SLACK_BOT_TOKEN}` };
+    for (let hop = 0; hop < 3; hop++) {
+      const res = await fetch(current, { headers, redirect: "manual" });
+      if (res.status >= 300 && res.status < 400) {
+        const loc = res.headers.get("location");
+        if (!loc) return agentError(503, 131009, "attachment unavailable", "missing redirect location");
+        let next;
+        try {
+          next = new URL(loc);
+        } catch {
+          return agentError(503, 131009, "attachment unavailable", "bad redirect");
+        }
+        if (next.hostname !== "files.slack.com") return agentError(503, 131009, "attachment unavailable", "redirect left files.slack.com");
+        current = next.toString();
+        continue;
+      }
+      if (!res.ok) return agentError(503, 131009, "attachment unavailable", `download ${res.status}`);
+      return new Response(res.body, { status: 200, headers: { "Content-Type": mime, "Cache-Control": "private, no-store" } });
+    }
+    return agentError(503, 131009, "attachment unavailable", "too many redirects");
   }
   async agentSend(body, presented) {
     const link = await this.feedLink(presented);
@@ -3036,6 +3143,12 @@ var index_default = {
           return json2({ challenge: payload.challenge });
         }
         return await relay.handleInteractivity(payload);
+      }
+      if (url.pathname.startsWith("/agent/v1/media/")) {
+        if (req.method !== "GET") {
+          return agentError2(400, 131009, "Missing or malformed required fields", "GET is required for /agent/v1/media/:id");
+        }
+        return await relay.agentMedia(decodeURIComponent(url.pathname.slice("/agent/v1/media/".length)), presentedBearer(url, req));
       }
       if (!FEED_ROUTES.has(url.pathname) && !authorized(url, req, env)) {
         return json2({ ok: false, error: "unauthorized" }, 401);
