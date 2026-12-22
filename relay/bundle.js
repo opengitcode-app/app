@@ -146360,6 +146360,15 @@ Send /wake here to start it, then resend your message${n2 > 1 ? "s" : ""} \u2014
     const chat = jidNormalizedUser(to);
     return !to || chat === pn || chat === lid ? lid || pn : to;
   }
+  async agentChatInviteUrl(jid) {
+    if (!jid || !this.sock) return null;
+    try {
+      const code = await this.sock.groupInviteCode(jid);
+      return code ? `https://chat.whatsapp.com/${code}` : null;
+    } catch {
+      return null;
+    }
+  }
   // ---------- endpoints ----------
   async status(linkId) {
     await this.loadBinds();
@@ -146368,6 +146377,8 @@ Send /wake here to start it, then resend your message${n2 > 1 ? "s" : ""} \u2014
     const entry = linkId ? this.binds[linkId] : void 0;
     const chat = linkId ? this.agentChats[linkId] : null;
     const primary = linkId ? null : await this.ctx.storage.get("agentChatJid");
+    const agentChatJid = chat?.jid ?? primary ?? null;
+    const agentChatInviteUrl = await this.agentChatInviteUrl(agentChatJid);
     return json({
       ok: true,
       connection: this.connection,
@@ -146380,7 +146391,8 @@ Send /wake here to start it, then resend your message${n2 > 1 ? "s" : ""} \u2014
       boundAt: entry?.boundAt ?? await this.ctx.storage.get("boundAt") ?? 0,
       bindCursor: entry ? entry.bindCursor : await this.ctx.storage.get("bindCursor") ?? null,
       welcomePending: entry?.welcomePending ?? await this.ctx.storage.get("welcomePending") === true,
-      agentChatJid: chat?.jid ?? primary ?? null,
+      agentChatJid,
+      agentChatInviteUrl,
       agentChatName: chat?.name ?? (linkId ? null : this.agentChatName),
       links: Object.values(this.links).map((link) => ({
         link_id: link.linkId,
