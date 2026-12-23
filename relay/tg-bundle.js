@@ -264,7 +264,6 @@ var RelayStore = class {
   statement(sql, ...params) {
     return this.db.prepare(sql).bind(this.connectionId, ...params);
   }
-  // ---------- meta ----------
   async getMeta(key) {
     const row = firstRow(
       await this.all(
@@ -293,7 +292,6 @@ var RelayStore = class {
       )
     );
   }
-  // ---------- links ----------
   linkStatement(input, nowMs) {
     const updatedAt = input.updatedAt ?? nowMs;
     return this.db.prepare(
@@ -403,7 +401,6 @@ var RelayStore = class {
       )
     );
   }
-  // ---------- bind state ----------
   async getBind(linkId) {
     return firstRow(
       await this.all(
@@ -452,7 +449,6 @@ var RelayStore = class {
       )
     );
   }
-  // ---------- queue ----------
   async enqueue(input) {
     const row = firstRow(await this.enqueueStatement(input).all());
     return { inserted: Boolean(row), seq: row?.seq ?? null };
@@ -609,7 +605,6 @@ var RelayStore = class {
       await this.run("DELETE FROM relay_queue WHERE connection_id = ?", this.connectionId)
     );
   }
-  // ---------- dedupe ----------
   async claimSeen(key, nowMs = this.clock()) {
     return changes(
       await this.run(
@@ -684,7 +679,6 @@ var RelayStore = class {
       await this.run("DELETE FROM relay_seen WHERE connection_id = ?", this.connectionId)
     );
   }
-  // ---------- placeholders ----------
   async getPlaceholder(linkId, promptTs) {
     return firstRow(
       await this.all(
@@ -797,7 +791,6 @@ var RelayStore = class {
       )
     );
   }
-  // ---------- permissions ----------
   async putPermission(input) {
     const row = firstRow(
       await this.all(
@@ -915,7 +908,6 @@ var RelayStore = class {
       )
     );
   }
-  // ---------- rate limits ----------
   async bumpRate(scopeKey, nowMs = this.clock(), limit = Number.POSITIVE_INFINITY) {
     const windowStart = Math.floor(nowMs / 6e4);
     const row = firstRow(await this.rateStatement(scopeKey, nowMs).all());
@@ -961,7 +953,6 @@ var RelayStore = class {
       )
     );
   }
-  // ---------- metrics ----------
   async getMetrics() {
     const row = firstRow(
       await this.all(
@@ -1035,7 +1026,6 @@ var RelayStore = class {
       );
     }
   }
-  // ---------- wake state ----------
   async getWake(linkId) {
     return firstRow(
       await this.all(
@@ -1091,7 +1081,6 @@ var RelayStore = class {
       )
     );
   }
-  // ---------- identity ----------
   async getIdentity(identityKey) {
     const row = firstRow(
       await this.all(
@@ -1131,7 +1120,6 @@ var RelayStore = class {
       )
     );
   }
-  // ---------- leases ----------
   async acquireLease(lockKey, owner, ttlMs = LEASE_TTL_MS, nowMs = this.clock()) {
     const expiresAt = nowMs + Math.max(1, ttlMs);
     const row = firstRow(
@@ -1185,7 +1173,6 @@ var RelayStore = class {
       )
     );
   }
-  // ---------- polls ----------
   async startPoll(linkId, nowMs = this.clock()) {
     const row = firstRow(
       await this.all(
@@ -1312,7 +1299,6 @@ var RelayStore = class {
       await sleep2(Math.min(tickMs, deadline - nowMs));
     }
   }
-  // ---------- targets ----------
   async putTarget(target) {
     await this.run(
       `INSERT INTO relay_target (${TARGET_COLUMNS})
@@ -1339,7 +1325,6 @@ var RelayStore = class {
       )
     );
   }
-  // ---------- reset / retention ----------
   async reset() {
     await this.db.batch([
       ...["relay_bind", "relay_queue", "relay_seen", "relay_placeholder", "relay_perm", "relay_wake"].map((table) => this.statement(`DELETE FROM ${table} WHERE connection_id = ?`)),
@@ -2363,7 +2348,6 @@ var TelegramRelay = class {
     __name(this, "TelegramRelay");
   }
   store;
-  // ---------- links ----------
   links() {
     return this.store.listLinks();
   }
@@ -2391,7 +2375,6 @@ var TelegramRelay = class {
     await this.initialLink();
     return this.store.findFeed(hash, primary);
   }
-  // ---------- identity ----------
   async ensureBot() {
     const tokenHash = await sha256Hex(this.env.BOT_TOKEN);
     const cached = await this.store.botIdentity();
@@ -2400,7 +2383,6 @@ var TelegramRelay = class {
     if (bot) await this.store.saveBot(bot, tokenHash);
     return bot;
   }
-  // ---------- webhook ingest ----------
   /** POST /webhook — Telegram update. Verify → dedupe → allowlist → queue. */
   async ingest(update) {
     if (!update || typeof update.update_id !== "number" || !Number.isSafeInteger(update.update_id)) {
@@ -2457,7 +2439,7 @@ var TelegramRelay = class {
       await sendMessage(
         this.env.BOT_TOKEN,
         chat,
-        "Telegram connected. Send a prompt to begin; /wake /sleep /autowake control power."
+        withAgentMark("Telegram connected. Send a prompt to begin; /wake /sleep /autowake control power.")
       );
     }
     if (accepted.duplicate) return duplicate();
@@ -2472,12 +2454,7 @@ var TelegramRelay = class {
     if (accepted.queued) this.wakeOnInbound(link);
     return json({ ok: true, queued: accepted.queued });
   }
-  /**
-   * Album webhook: the first item of a media_group_id creates one queue row
-   * (carrying the album meta); later items within the quiet window are
-   * appended to that row. Duplicate message ids and expired windows are
-   * handled here too.
-   */
+  /** First album item opens a row; later items within the quiet window append. */
   async handleAlbumUpdate(eventKey, link, chat, msg, groupId) {
     const dup = /* @__PURE__ */ __name(() => json({ ok: true, duplicate: true }), "dup");
     const enteredAt = Date.now();
@@ -2635,7 +2612,6 @@ var TelegramRelay = class {
     const res = await setWebhook(this.env.BOT_TOKEN, `${origin}/webhook`, this.env.WEBHOOK_SECRET);
     return json({ ok: res.ok, description: res.description ?? null });
   }
-  // ---------- feed routes ----------
   async agentUpdates(limit, timeoutSec, offset, presented, signal) {
     if (!presented) return json({ ok: false, error: "unauthorized" }, 401);
     const hash = await sha256Hex(presented);
@@ -2963,7 +2939,6 @@ var TelegramRelay = class {
       await this.store.releaseLease(key, owner);
     }
   }
-  // ---------- management ----------
   health() {
     return json({
       ok: true,
@@ -3072,7 +3047,6 @@ var TelegramRelay = class {
     }
     return json({ ok: true, operation_id: operationId, boundAt: bound.bound_at, bindCursor: bound.bind_cursor, connection: "open" });
   }
-  /** The agent chat for a link already exists (the user's private chat). */
   async groupCreate(body) {
     const linkId = typeof body?.link_id === "string" && body.link_id.trim() ? body.link_id.trim().slice(0, 64) : "";
     const link = linkId ? (await this.links()).find((entry) => entry.link_id === linkId) ?? null : await this.primaryLink();
