@@ -145282,6 +145282,23 @@ ${label}` : label;
   }
 };
 
+// src/chats.mts
+init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
+init_performance2();
+function normalizeGroupList(groups) {
+  const entries = Array.isArray(groups) ? groups : Object.entries(groups ?? {}).map(([jid, meta]) => {
+    return typeof meta === "string" ? { id: jid, subject: meta } : { id: jid, ...meta };
+  });
+  return entries.map((group) => {
+    const jid = typeof group === "string" ? group : group?.id ?? "";
+    if (!jid.endsWith("@g.us")) return null;
+    const subject = typeof group === "string" ? "" : group?.subject ?? "";
+    const name = subject.trim().slice(0, 120) || jid;
+    return { jid, name };
+  }).filter((chat) => chat !== null).sort((a2, b) => a2.name.localeCompare(b.name) || a2.jid.localeCompare(b.jid));
+}
+__name(normalizeGroupList, "normalizeGroupList");
+
 // src/index.ts
 function authorized(url, req, env2) {
   const presented = presentedBearer(url, req);
@@ -145512,6 +145529,9 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   pollGen = {};
   pollInFlight = /* @__PURE__ */ new Set();
   lastPollAt = {};
+  static CHAT_LIST_TTL_MS = 24 * 60 * 60 * 1e3;
+  lastChatListSync = 0;
+  chatListSyncInFlight = null;
   async health() {
     return json({
       ok: true,
@@ -145646,7 +145666,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
    * sent it while the rotation was still bringing the socket down) and remembers
    * the feed cursor, so messages sent during the workspace restart are delivered.
    */
-  async bind(operationId, workspaceName, repoName, linkId, connectionId) {
+  async bind(operationId, workspaceName, repoName, linkId, connectionId, renameChat = true) {
     return this.serializePower(async () => {
       await this.loadBinds();
       const previous = this.bindFor(linkId).operationId ?? null;
@@ -145663,10 +145683,10 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         this.wakePendingUntil[target] = 0;
         this.invalidatePoll(target);
       }
-      return this.prepareBind(operationId, workspaceName, repoName, linkId, connectionId);
+      return this.prepareBind(operationId, workspaceName, repoName, linkId, connectionId, renameChat);
     });
   }
-  async prepareBind(operationId, workspaceName, repoName, linkId, connectionId) {
+  async prepareBind(operationId, workspaceName, repoName, linkId, connectionId, renameChat = true) {
     const now = Date.now();
     const cursor = this.inbound.maxSeq();
     const key = linkId ?? "_";
@@ -145680,15 +145700,11 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       operationId: operationId ?? null
     };
     await this.loadAgentChats();
-    if (linkId) {
-      if (repoName) this.agentChatRenames[linkId] = repoName;
-      await this.ctx.storage.put("agentChatRenames", this.agentChatRenames);
-    } else if (repoName) {
-      this.agentChatName = repoName;
-    }
+    if (linkId && renameChat && repoName) this.agentChatRenames[linkId] = repoName;
+    await this.ctx.storage.put("agentChatRenames", this.agentChatRenames);
     await this.armAt(now + 1e3);
     const existing = linkId ? this.agentChats[linkId]?.jid : await this.ctx.storage.get("agentChatJid");
-    const renameChat = Boolean(repoName) && Boolean(existing);
+    const shouldRename = Boolean(repoName) && Boolean(existing);
     const mirror = !linkId || linkId === this.primaryLinkId();
     await this.ctx.storage.put({
       binds: this.binds,
@@ -145702,12 +145718,16 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         welcomeLinkId: linkId ?? "",
         welcomeConnectionId: connectionId ?? ""
       } : {},
-      ...linkId ? {} : { agentChatName: this.agentChatName, agentChatRenamePending: renameChat }
+      ...linkId ? {} : { agentChatName: this.agentChatName, agentChatRenamePending: shouldRename }
     });
     this.log("bind", { cursor, linkId: linkId ?? null });
     if (this.connection === "open") {
       this.ctx.waitUntil((async () => {
-        await this.ensureAgentChat(linkId, linkId ? repoName : void 0, linkId ? connectionId : void 0).catch((error) => this.log("agent_chat.error", String(error)));
+        await this.ensureAgentChat(
+          linkId,
+          linkId ? renameChat ? repoName : void 0 : void 0,
+          linkId ? connectionId : void 0
+        ).catch((error) => this.log("agent_chat.error", String(error)));
         await this.sendWelcome(key);
       })());
     }
@@ -146216,6 +146236,10 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         this.log("message", { seq: row.seq, type, fromMe, ours: row.ours, jid: row.remoteJid, text });
       }
       this.messages = this.messages.slice(-100);
+    });
+    sock.ev.on("groups.update", () => {
+      this.ctx.waitUntil(this.refreshChatList(true, 1e4).catch(() => {
+      }));
     });
     return sock;
   }
@@ -146754,6 +146778,54 @@ This page refreshes every 15 s for a fresh QR.</p>
       if (chat.jid === jid) return linkId;
     }
     return null;
+  }
+  async loadChatList() {
+    return await this.ctx.storage.get("chatList") ?? null;
+  }
+  /**
+   * Refresh the group list from Baileys and cache it. The dashboard lists only
+   * groups present in the snapshot: no DMs, no invite-only or later groups
+   * unless Baileys returns them. Renames trigger a throttled refresh; removals
+   * appear on the next refresh (daily TTL or explicit `/chats/refresh`).
+   */
+  async refreshChatList(force, minIntervalMs) {
+    const now = Date.now();
+    if (!force && now - this.lastChatListSync < minIntervalMs) {
+      return await this.loadChatList() ?? { fetchedAt: now, chats: [] };
+    }
+    this.lastChatListSync = now;
+    if (this.chatListSyncInFlight) return this.chatListSyncInFlight;
+    this.chatListSyncInFlight = (async () => {
+      const stored = await this.loadChatList();
+      if (!force && stored && now - stored.fetchedAt < _WhatsSession.CHAT_LIST_TTL_MS) {
+        return stored;
+      }
+      await this.ensureSocket();
+      const deadline = Date.now() + 8e3;
+      while (this.connection !== "open" && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 300));
+      }
+      if (this.connection !== "open" || !this.sock) {
+        return stored ?? { fetchedAt: now, chats: [] };
+      }
+      const groups = await this.sock.groupFetchAllParticipating();
+      const snapshot = { fetchedAt: Date.now(), chats: normalizeGroupList(groups) };
+      await this.ctx.storage.put("chatList", snapshot);
+      return snapshot;
+    })().finally(() => {
+      this.chatListSyncInFlight = null;
+    });
+    return this.chatListSyncInFlight;
+  }
+  /** GET /chats?refresh=1 — management route; returns the cached group list. */
+  async chats(force = false) {
+    const snapshot = await this.refreshChatList(force, 0);
+    return json({
+      ok: true,
+      connected: this.connection === "open",
+      fetchedAt: snapshot.fetchedAt,
+      chats: snapshot.chats
+    });
   }
   /**
    * Serialize group creation: the socket-open path and an Edge bind can race,
@@ -147405,6 +147477,8 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
     this.pollInFlight.clear();
     this.lastPollAt = {};
     this.wakePendingUntil = {};
+    this.lastChatListSync = 0;
+    this.chatListSyncInFlight = null;
     await this.ctx.storage.deleteAlarm();
     await this.ctx.storage.deleteAll();
     this.inbound = new InboundQueue(this.ctx.storage);
@@ -147527,7 +147601,14 @@ var index_default = {
             return json({ ok: false, error: "invalid connection_id" }, 400);
           }
           const connectionId = typeof rawConnection === "string" ? rawConnection.trim() || void 0 : void 0;
-          return stub.bind(operationId, workspaceName, repoName, linkId, connectionId);
+          return stub.bind(
+            operationId,
+            workspaceName,
+            repoName,
+            linkId,
+            connectionId,
+            body?.rename_chat !== false
+          );
         }
         case "/group-create":
           if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
@@ -147535,10 +147616,16 @@ var index_default = {
         case "/group-rename":
           if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
           return stub.groupRename(await req.json().catch(() => null));
+        case "/chats":
+          if (req.method !== "GET") return json({ ok: false, error: "GET only" }, 405);
+          return stub.chats(url.searchParams.get("refresh") === "1");
+        case "/chats/refresh":
+          if (req.method !== "POST") return json({ ok: false, error: "POST only" }, 405);
+          return stub.chats(true);
         case "/catchup":
           return stub.catchup();
         default:
-          return json({ ok: false, routes: ["/health", "/pair", "/link", "/paircode", "/status", "/send", "/respond", "/autoreply", "/messages", "/idle", "/reset", "/wake", "/sleep", "/catchup", "/group-create", "/group-rename", "/links/sync", "/agent/v1/updates", "/agent/v1/media/:id", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind"] }, 404);
+          return json({ ok: false, routes: ["/health", "/pair", "/link", "/paircode", "/status", "/send", "/respond", "/autoreply", "/messages", "/idle", "/reset", "/wake", "/sleep", "/catchup", "/group-create", "/group-rename", "/chats", "/chats/refresh", "/links/sync", "/agent/v1/updates", "/agent/v1/media/:id", "/agent/v1/messages", "/agent/v1/statuses", "/agent/v1/bind"] }, 404);
       }
     } catch (e4) {
       return json(
