@@ -1,3 +1,6 @@
+var __defProp = Object.defineProperty;
+var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
+
 // ../shared/src/schema.ts
 var QUEUE_COLUMNS = `seq, connection_id, link_id, account, wa_message_id, chat_jid,
   sender_id, thread_ts, text, message_ts, event_type, notified, context_id,
@@ -221,12 +224,15 @@ var LEASE_TTL_MS = 3e4;
 function resultRows(result) {
   return result?.results ?? [];
 }
+__name(resultRows, "resultRows");
 function firstRow(result) {
   return resultRows(result)[0] ?? null;
 }
+__name(firstRow, "firstRow");
 function changes(result) {
   return Number(result?.meta?.changes ?? 0);
 }
+__name(changes, "changes");
 var LINK_COLUMNS = `connection_id, link_id, feed_id, bearer_hash, chat_jid,
   auto_wake, workspace_id, owner_user_id, bind_pending, bind_expires_at, updated_at`;
 var QUEUE_COLUMNS2 = `seq, connection_id, link_id, account, wa_message_id, chat_jid,
@@ -242,6 +248,12 @@ var RelayStore = class {
     this.db = db;
     this.connectionId = connectionId;
     this.clock = clock;
+  }
+  db;
+  connectionId;
+  clock;
+  static {
+    __name(this, "RelayStore");
   }
   all(sql, ...params) {
     return this.db.prepare(sql).bind(...params).all();
@@ -618,6 +630,21 @@ var RelayStore = class {
       )
     );
     return Boolean(row);
+  }
+  /** Claim an update id for an album append without spending the chat rate limit. */
+  async claimUpdate(eventKey, linkId, chatJid) {
+    if (chatJid === null) return false;
+    return changes(await this.run(
+      `INSERT OR IGNORE INTO relay_seen (connection_id, seen_key, seen_at)
+       SELECT ?1, ?2, ?3 WHERE EXISTS (
+         SELECT 1 FROM relay_link WHERE connection_id = ?1 AND link_id = ?4 AND chat_jid = ?5
+       )`,
+      this.connectionId,
+      eventKey,
+      this.clock(),
+      linkId,
+      chatJid
+    )) > 0;
   }
   async trimSeen(nowMs = this.clock(), maxRows = SEEN_MAX_ROWS, retentionMs = SEEN_RETENTION_MS) {
     let removed = changes(
@@ -1338,6 +1365,27 @@ var RelayStore = class {
   }
 };
 
+// ../shared/src/album.ts
+function albumMediaMetaJson(groupId, readyAtMs, items) {
+  return JSON.stringify({ album: { group_id: groupId, ready_at_ms: readyAtMs, items } });
+}
+__name(albumMediaMetaJson, "albumMediaMetaJson");
+function parseAlbumMediaMeta(raw) {
+  if (!raw) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object") return null;
+  const record = parsed;
+  const album = record.album && typeof record.album === "object" ? record.album : record;
+  if (!album || typeof album !== "object" || typeof album.group_id !== "string") return null;
+  return album;
+}
+__name(parseAlbumMediaMeta, "parseAlbumMediaMeta");
+
 // ../shared/src/provider-store.ts
 var CURRENT_POLL = `SELECT 1 FROM relay_poll p JOIN relay_link l USING (connection_id, link_id)
   WHERE p.connection_id = ?1 AND p.link_id = ?2 AND p.poll_gen = ?3 AND l.bearer_hash = ?4`;
@@ -1346,16 +1394,20 @@ var CURRENT_SWEEP = `EXISTS (SELECT 1 FROM relay_lock
 function wait(ms, signal) {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const done = () => {
+    const done = /* @__PURE__ */ __name(() => {
       clearTimeout(timer);
       signal.removeEventListener("abort", done);
       resolve();
-    };
+    }, "done");
     const timer = setTimeout(done, ms);
     signal.addEventListener("abort", done, { once: true });
   });
 }
+__name(wait, "wait");
 var ProviderStore = class extends RelayStore {
+  static {
+    __name(this, "ProviderStore");
+  }
   async initializeLink(linkId, hash) {
     return changes(await this.statement(
       `INSERT INTO relay_link (connection_id, link_id, bearer_hash, updated_at)
@@ -1381,10 +1433,10 @@ var ProviderStore = class extends RelayStore {
     const versionGuard = `EXISTS (SELECT 1 FROM relay_target WHERE connection_id = ?1)
       AND NOT EXISTS (SELECT 1 FROM relay_meta WHERE connection_id = ?1
         AND key = 'links_version' AND CAST(value AS INTEGER) > ?2)`;
-    const sameBind = (incoming, current) => `${incoming}.bind_pending = 1 AND ${incoming}.chat_jid IS NULL
+    const sameBind = /* @__PURE__ */ __name((incoming, current) => `${incoming}.bind_pending = 1 AND ${incoming}.chat_jid IS NULL
        AND (${incoming}.bind_expires_at IS ${current}.bind_expires_at
          OR COALESCE(${incoming}.bind_expires_at <= ${current}.bind_expires_at, 0)
-         OR ${current}.chat_jid IS NOT NULL)`;
+         OR ${current}.chat_jid IS NOT NULL)`, "sameBind");
     const chat = `CASE WHEN ${sameBind("excluded", "relay_link")}
       THEN relay_link.chat_jid ELSE excluded.chat_jid END`;
     const pending = `CASE WHEN ${sameBind("excluded", "relay_link")}
@@ -1393,14 +1445,14 @@ var ProviderStore = class extends RelayStore {
       THEN relay_link.owner_user_id ELSE excluded.owner_user_id END`;
     const expires = `CASE WHEN ${sameBind("excluded", "relay_link")}
       THEN relay_link.bind_expires_at ELSE excluded.bind_expires_at END`;
-    const changedLinks = (filter) => `SELECT l.link_id FROM relay_link l
+    const changedLinks = /* @__PURE__ */ __name((filter) => `SELECT l.link_id FROM relay_link l
       LEFT JOIN (
         SELECT value ->> 'link_id' AS link_id, value ->> 'chat_jid' AS chat_jid,
           value ->> 'bind_pending' AS bind_pending, value ->> 'bind_expires_at' AS bind_expires_at,
           value ->> 'bearer_hash' AS bearer_hash, value ->> 'feed_id' AS feed_id
         FROM json_each(?3)
       ) incoming USING (link_id)
-      WHERE l.connection_id = ?1 AND (incoming.link_id IS NULL OR (${filter}))`;
+      WHERE l.connection_id = ?1 AND (incoming.link_id IS NULL OR (${filter}))`, "changedLinks");
     const changedChat = `NOT (${sameBind("incoming", "l")}) AND incoming.chat_jid IS NOT l.chat_jid`;
     const statements = [
       this.statement(
@@ -1579,11 +1631,11 @@ var ProviderStore = class extends RelayStore {
     ]);
     return { claimed: resultRows(claimed).length > 0, queued: resultRows(queued).length > 0 };
   }
-  async setProgress(linkId, owner, chat, messageId, frame, now = this.clock()) {
+  async setProgress(linkId, owner, chat, messageId, frame, now = this.clock(), promptTs = "") {
     return changes(await this.statement(
       `INSERT INTO relay_placeholder (connection_id, link_id, prompt_ts, chat_jid, message_id,
          created_at, last_seen_at, last_edit_at, last_text, closed_at)
-       SELECT ?1, ?2, '', ?4, ?5, ?7, ?7, ?7, ?6, CASE WHEN ?5 IS NULL THEN ?7 END
+       SELECT ?1, ?2, ?9, ?4, ?5, ?7, ?7, ?7, ?6, CASE WHEN ?5 IS NULL THEN ?7 END
        WHERE EXISTS (SELECT 1 FROM relay_lock
          WHERE connection_id = ?1 AND lock_key = ?8 AND owner = ?3 AND expires_at > ?7)
        ON CONFLICT (connection_id, link_id, prompt_ts) DO UPDATE SET chat_jid = excluded.chat_jid,
@@ -1595,7 +1647,8 @@ var ProviderStore = class extends RelayStore {
       messageId,
       frame,
       now,
-      `progress:${linkId}`
+      `progress:${linkId}`,
+      promptTs
     ).run()) > 0;
   }
   async expiredProgress(now, limit, ttl = PLACEHOLDER_TTL_MS) {
@@ -1708,6 +1761,62 @@ var ProviderStore = class extends RelayStore {
       )
     ]);
   }
+  async albumMetas(linkId, chatJid) {
+    const found = await this.statement(
+      `SELECT seq, media_meta FROM relay_queue
+       WHERE connection_id = ? AND link_id = ? AND chat_jid = ? AND media_meta IS NOT NULL
+       ORDER BY seq ASC`,
+      linkId,
+      chatJid
+    ).all();
+    const metas = [];
+    for (const row of resultRows(found)) {
+      const meta = parseAlbumMediaMeta(row.media_meta);
+      if (meta) metas.push({ seq: row.seq, meta });
+    }
+    return metas;
+  }
+  async findAlbumByGroupId(linkId, chatJid, groupId) {
+    for (const { seq, meta } of await this.albumMetas(linkId, chatJid)) {
+      if (meta.group_id === groupId) return { seq, meta };
+    }
+    return null;
+  }
+  async firstOpenAlbumSeq(linkId, chatJid, now = this.clock()) {
+    for (const { seq, meta } of await this.albumMetas(linkId, chatJid)) {
+      if (now < meta.ready_at_ms) return seq;
+    }
+    return null;
+  }
+  async appendAlbumItem(linkId, chatJid, groupId, item, nowMs = this.clock()) {
+    return changes(await this.statement(
+      `UPDATE relay_queue
+       SET media_meta = json_set(
+         media_meta,
+         '$.album.items',
+         json_insert(
+           json_extract(media_meta, '$.album.items'),
+           '$[' || json_array_length(json_extract(media_meta, '$.album.items')) || ']',
+           json(?2)
+         )
+       )
+       WHERE connection_id = ?1 AND link_id = ?3 AND chat_jid = ?4
+         AND json_extract(media_meta, '$.album.group_id') = ?5
+         AND json_extract(media_meta, '$.album.ready_at_ms') > ?6`,
+      JSON.stringify(item),
+      linkId,
+      chatJid,
+      groupId,
+      nowMs
+    ).run()) > 0;
+  }
+  async setQueueMediaMeta(seq, meta) {
+    await this.statement(
+      `UPDATE relay_queue SET media_meta = ?2 WHERE connection_id = ?1 AND seq = ?3`,
+      meta,
+      seq
+    ).run();
+  }
   async byMessageId(id, linkId) {
     return firstRow(await this.statement(
       `SELECT q.* FROM relay_queue q JOIN relay_link l USING (connection_id, link_id)
@@ -1763,29 +1872,39 @@ var ProviderStore = class extends RelayStore {
     ]);
     return resultRows(confirmed).length > 0;
   }
-  async readFeed(hash, primary, limit, timeout, offset, signal) {
+  async readFeed(hash, primary, limit, timeout, offset, signal, albumGate = false) {
     if (signal.aborted) return { kind: "aborted" };
     const poll = await this.beginFeedPoll(hash, primary);
     if (!poll) return { kind: "unauthorized" };
-    const cursor = poll.bind_cursor ?? (offset === null || offset > poll.head ? poll.head : Math.max(0, offset));
+    let cursor = poll.bind_cursor ?? (offset === null || offset > poll.head ? poll.head : Math.max(0, offset));
     const cap = Number.isFinite(limit) && limit >= 1 ? Math.min(100, Math.floor(limit)) : 50;
     const deadline = this.clock() + Math.min(Math.max(timeout || 0, 0) * 1e3, POLL_HOLD_MS);
-    const tick = this.statement(
+    let barrier = null;
+    const buildTick = /* @__PURE__ */ __name((cursorParam, barrierParam) => this.statement(
       `SELECT q.* FROM relay_poll p JOIN relay_link l USING (connection_id, link_id)
        LEFT JOIN relay_queue q ON q.connection_id = l.connection_id AND q.link_id = l.link_id
-         AND q.chat_jid = l.chat_jid AND q.seq > ?5
+         AND q.chat_jid = l.chat_jid AND q.seq > ?5 ${barrierParam === null ? "" : "AND q.seq < ?7"}
        WHERE p.connection_id = ?1 AND p.link_id = ?2 AND p.poll_gen = ?3 AND l.bearer_hash = ?4
        ORDER BY q.seq LIMIT ?6`,
       poll.link_id,
       poll.poll_gen,
       hash,
-      cursor,
-      cap
-    );
+      cursorParam,
+      cap,
+      ...barrierParam === null ? [] : [barrierParam]
+    ), "buildTick");
     while (!signal.aborted) {
-      const rows = resultRows(await tick.all());
+      if (albumGate) {
+        const link = await this.findFeed(hash, primary);
+        barrier = null;
+        if (link?.chat_jid) {
+          barrier = await this.firstOpenAlbumSeq(link.link_id, link.chat_jid, this.clock());
+          if (barrier !== null && cursor >= barrier) cursor = barrier - 1;
+        }
+      }
+      const rows = resultRows(await buildTick(cursor, barrier).all());
       if (signal.aborted) break;
-      if (!rows.length) return { kind: "replaced" };
+      if (!rows.length && !(albumGate && barrier !== null)) return { kind: "replaced" };
       const messages = rows.filter((row) => row.seq !== null);
       if (messages.length) {
         const delivered = await this.finishFeedPoll(poll.link_id, poll.poll_gen, hash, poll.bind_cursor, messages.map(({ seq }) => seq));
@@ -1807,6 +1926,7 @@ function secretEquals(a, b) {
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
 }
+__name(secretEquals, "secretEquals");
 function authorizeSweep(req, env) {
   const secret = env.SWEEP_SECRET?.trim();
   if (!secret) return false;
@@ -1814,15 +1934,18 @@ function authorizeSweep(req, env) {
   if (!header?.startsWith("Bearer ")) return false;
   return secretEquals(header.slice("Bearer ".length).trim(), secret);
 }
+__name(authorizeSweep, "authorizeSweep");
 async function sha256Hex(value) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
 }
+__name(sha256Hex, "sha256Hex");
 function randomHex(bytes) {
   const buf = new Uint8Array(bytes);
   crypto.getRandomValues(buf);
   return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
 }
+__name(randomHex, "randomHex");
 
 // src/inbound-queue.ts
 function parseChatCommand(text) {
@@ -1846,6 +1969,7 @@ function parseChatCommand(text) {
       return null;
   }
 }
+__name(parseChatCommand, "parseChatCommand");
 var MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 function tgMedia(msg) {
   if (!msg) return null;
@@ -1855,7 +1979,7 @@ function tgMedia(msg) {
   const video = msg.video;
   const videoNote = msg.video_note;
   const document = msg.document;
-  const pick = (fileRef, mime, name, voiceFlag, seconds, fileLength) => fileRef ? { mime, name, voice: voiceFlag, seconds, fileLength, fileRef } : null;
+  const pick = /* @__PURE__ */ __name((fileRef, mime, name, voiceFlag, seconds, fileLength) => fileRef ? { mime, name, voice: voiceFlag, seconds, fileLength, fileRef } : null, "pick");
   if (photos?.length) {
     const last = photos[photos.length - 1];
     return pick(last.file_id, "image/jpeg", null, false, null, last.file_size ?? null);
@@ -1877,6 +2001,7 @@ function tgMedia(msg) {
   }
   return null;
 }
+__name(tgMedia, "tgMedia");
 function mediaBody(media) {
   const dur = media.seconds ? ` ${Math.floor(media.seconds / 60)}:${String(media.seconds % 60).padStart(2, "0")}` : "";
   if (media.voice) return `[Voice note ${media.mime}${dur}]`;
@@ -1885,6 +2010,7 @@ function mediaBody(media) {
   if (media.mime.startsWith("audio/")) return `[Audio ${media.mime}${dur}]`;
   return media.name ? `[Document ${media.name} ${media.mime}]` : `[File ${media.mime}]`;
 }
+__name(mediaBody, "mediaBody");
 function telegramQueueRow(linkId, account, chat, row) {
   const media = row.media && (row.media.fileLength ?? 0) <= MAX_MEDIA_BYTES ? row.media : null;
   return {
@@ -1899,9 +2025,53 @@ function telegramQueueRow(linkId, account, chat, row) {
     mediaMeta: media ? JSON.stringify({ file_id: media.fileRef }) : null
   };
 }
+__name(telegramQueueRow, "telegramQueueRow");
+
+// src/album.ts
+var ALBUM_QUIET_MS = 2e3;
+function extractAlbumItem(msg) {
+  const messageId = String(msg.message_id);
+  const caption = typeof msg.caption === "string" ? msg.caption : typeof msg.text === "string" ? msg.text : null;
+  const media = tgMedia(msg);
+  if (caption === null && media === null) return null;
+  if (media && (media.fileLength ?? 0) > MAX_MEDIA_BYTES) {
+    return { message_id: messageId, caption, file_id: null, mime: null, name: null, voice: false, note: "attachment too large" };
+  }
+  if (media) {
+    return { message_id: messageId, caption, file_id: media.fileRef, mime: media.mime, name: media.name, voice: media.voice, note: null };
+  }
+  return { message_id: messageId, caption, file_id: null, mime: null, name: null, voice: false, note: null };
+}
+__name(extractAlbumItem, "extractAlbumItem");
+var messageIdNumber = /* @__PURE__ */ __name((item) => {
+  const parsed = Number(item.message_id);
+  return Number.isSafeInteger(parsed) ? parsed : Number.MAX_SAFE_INTEGER;
+}, "messageIdNumber");
+function albumPartsText(items) {
+  const parts = [];
+  for (const item of items) {
+    if (item.note) parts.push(item.caption ? `${item.caption}: ${item.note}` : item.note);
+    else if (item.caption) parts.push(item.caption);
+  }
+  return parts.join("\n");
+}
+__name(albumPartsText, "albumPartsText");
+function readTelegramAlbumParts(raw, now = Date.now()) {
+  const meta = parseAlbumMediaMeta(raw);
+  if (!meta) return null;
+  const items = [...meta.items].sort((a, b) => messageIdNumber(a) - messageIdNumber(b));
+  const eligible = items.filter((item) => Boolean(item.file_id) && Boolean(item.mime) && !item.note);
+  return {
+    primary: eligible[0] ?? null,
+    attachments: eligible.slice(1),
+    text: albumPartsText(items),
+    open: now < meta.ready_at_ms
+  };
+}
+__name(readTelegramAlbumParts, "readTelegramAlbumParts");
 
 // src/render.ts
-var escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+var escapeHtml = /* @__PURE__ */ __name((s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"), "escapeHtml");
 function waToTelegramHtml(md) {
   return md.split(/(```[\s\S]*?```)/g).map((part) => {
     if (part.startsWith("```") && part.endsWith("```") && part.length >= 6) {
@@ -1916,20 +2086,24 @@ function waToTelegramHtml(md) {
     }).join("");
   }).join("");
 }
+__name(waToTelegramHtml, "waToTelegramHtml");
 function withAgentMark(text) {
   if (text.includes("\u2728")) return text;
   const first = [...text][0] ?? "";
   if (first !== "`" && /[\u{2190}-\u{2BFF}\u{1F000}-\u{1FAFF}]/u.test(first)) return text;
   return text.startsWith("`") ? "`\u2728 " + text.slice(1) : "\u2728 " + text;
 }
+__name(withAgentMark, "withAgentMark");
 function stripWaMarkup(md) {
   return md.replace(/```[\w+-]*\n?([\s\S]*?)```/g, "$1").replace(/`([^`\n]*)`/g, "$1").replace(/\*([^*\n]+)\*/g, "$1").replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s).,!?:;])/g, "$1$2").replace(/~([^~\n]+)~/g, "$1");
 }
+__name(stripWaMarkup, "stripWaMarkup");
 
 // src/telegram.ts
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+__name(sleep, "sleep");
 async function callBot(token, method, body, maxRetries = 2) {
   for (let attempt = 0; ; attempt++) {
     let res;
@@ -1960,11 +2134,13 @@ async function callBot(token, method, body, maxRetries = 2) {
     };
   }
 }
+__name(callBot, "callBot");
 async function getMe(token) {
   const r = await callBot(token, "getMe");
   const result = r.result;
   return result?.id && result.username ? { id: result.id, username: result.username } : null;
 }
+__name(getMe, "getMe");
 var RICH_LIMIT = 3800;
 async function sendMessage(token, chatId, text, rich = false, replyMarkup, maxRetries) {
   const markup = replyMarkup ? { reply_markup: replyMarkup } : {};
@@ -1982,15 +2158,18 @@ async function sendMessage(token, chatId, text, rich = false, replyMarkup, maxRe
   }
   return callBot(token, "sendMessage", { chat_id: chatId, text: stripWaMarkup(text).slice(0, 4096), ...markup }, maxRetries);
 }
+__name(sendMessage, "sendMessage");
 async function answerCallbackQuery(token, callbackQueryId, text) {
   return callBot(token, "answerCallbackQuery", {
     callback_query_id: callbackQueryId,
     text: text.slice(0, 200)
   });
 }
+__name(answerCallbackQuery, "answerCallbackQuery");
 async function clearKeyboard(token, chatId, messageId, maxRetries) {
   return callBot(token, "editMessageReplyMarkup", { chat_id: chatId, message_id: messageId }, maxRetries);
 }
+__name(clearKeyboard, "clearKeyboard");
 async function editMessageText(token, chatId, messageId, text, rich = false, maxRetries) {
   const plain = { chat_id: chatId, message_id: messageId, text: text.slice(0, 4096) };
   if (!rich) return callBot(token, "editMessageText", plain, maxRetries);
@@ -2009,9 +2188,11 @@ async function editMessageText(token, chatId, messageId, text, rich = false, max
     text: stripWaMarkup(text).slice(0, 4096)
   }, maxRetries);
 }
+__name(editMessageText, "editMessageText");
 async function deleteMessage(token, chatId, messageId, maxRetries) {
   return callBot(token, "deleteMessage", { chat_id: chatId, message_id: messageId }, maxRetries);
 }
+__name(deleteMessage, "deleteMessage");
 async function setWebhook(token, url, secret) {
   return callBot(token, "setWebhook", {
     url,
@@ -2020,6 +2201,7 @@ async function setWebhook(token, url, secret) {
     drop_pending_updates: false
   });
 }
+__name(setWebhook, "setWebhook");
 
 // src/index.ts
 var FEED_ROUTES = /* @__PURE__ */ new Set(["/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses"]);
@@ -2036,16 +2218,20 @@ function presentedBearer(url, req) {
   if (header?.startsWith("Bearer ")) return header.slice("Bearer ".length).trim() || null;
   return url.searchParams.get("s");
 }
+__name(presentedBearer, "presentedBearer");
 function secretAuthorized(presented, secret) {
   return Boolean(presented) && secretEquals(presented, secret);
 }
+__name(secretAuthorized, "secretAuthorized");
 function authorized(url, req, env) {
   return secretAuthorized(presentedBearer(url, req), env.BEARER_TOKEN);
 }
+__name(authorized, "authorized");
 function json(data, status = 200) {
   const init = typeof status === "number" ? { status } : { status: status.status ?? 200, headers: status.headers };
   return Response.json(data, init);
 }
+__name(json, "json");
 function agentError(status, code, message, details, headers) {
   return Response.json(
     {
@@ -2060,11 +2246,13 @@ function agentError(status, code, message, details, headers) {
     { status, headers }
   );
 }
+__name(agentError, "agentError");
 function parseUserParticipant(value) {
   if (typeof value !== "string") return null;
   const match = /^user:(-?\d+)$/.exec(value);
   return match ? match[1] : null;
 }
+__name(parseUserParticipant, "parseUserParticipant");
 function powerFailureText(result) {
   const err = result.body.edge?.error ?? result.body.error;
   switch (err) {
@@ -2085,6 +2273,7 @@ function powerFailureText(result) {
       return "Couldn't start the workspace. Check the dashboard.";
   }
 }
+__name(powerFailureText, "powerFailureText");
 async function edgePower(env, action, requestId, linkId, enabled, timeout = 15e3) {
   const url = env.WA_POWER_URL;
   const target = linkId ?? env.LINK_ID;
@@ -2118,17 +2307,60 @@ async function edgePower(env, action, requestId, linkId, enabled, timeout = 15e3
     clearTimeout(timer);
   }
 }
+__name(edgePower, "edgePower");
 function wait2(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
+__name(wait2, "wait");
 async function jsonBody(req) {
   return await req.json().catch(() => null);
 }
+__name(jsonBody, "jsonBody");
+function telegramFeedMessage(row, from) {
+  const parts = row.media_meta ? readTelegramAlbumParts(row.media_meta) : null;
+  const message = {
+    from: `user:${from}`,
+    id: row.wa_message_id,
+    timestamp: String(row.message_ts),
+    type: "text",
+    text: { body: parts?.text || row.text },
+    ...row.context_id ? { context: { id: row.context_id } } : {}
+  };
+  if (parts) {
+    if (parts.primary) {
+      message.media = {
+        mime: parts.primary.mime,
+        name: parts.primary.name,
+        voice: parts.primary.voice
+      };
+    }
+    if (parts.attachments.length) {
+      message.attachments = parts.attachments.map((item) => ({
+        id: item.message_id,
+        mime: item.mime,
+        name: item.name
+      }));
+    }
+  } else if (row.media_mime) {
+    message.media = {
+      mime: row.media_mime,
+      name: row.media_name,
+      voice: row.media_voice === 1
+    };
+  }
+  return message;
+}
+__name(telegramFeedMessage, "telegramFeedMessage");
 var TelegramRelay = class {
   constructor(env, ctx) {
     this.env = env;
     this.ctx = ctx;
     this.store = new ProviderStore(env.RELAY_DB, env.CONNECTION_ID || env.LINK_ID || "default");
+  }
+  env;
+  ctx;
+  static {
+    __name(this, "TelegramRelay");
   }
   store;
   // ---------- links ----------
@@ -2175,7 +2407,7 @@ var TelegramRelay = class {
       return json({ ok: true });
     }
     const eventKey = String(update.update_id);
-    const duplicate = () => json({ ok: true, duplicate: true });
+    const duplicate = /* @__PURE__ */ __name(() => json({ ok: true, duplicate: true }), "duplicate");
     const callback = update.callback_query;
     if (callback) return this.handlePermissionCallback(eventKey, callback);
     const msg = update.message;
@@ -2201,6 +2433,10 @@ var TelegramRelay = class {
       if (!await this.store.claimSeen(eventKey)) return duplicate();
       console.log(JSON.stringify({ event: "ingest.dropped", chat, update_id: update.update_id }));
       return json({ ok: true, dropped: "not_allowlisted" });
+    }
+    const groupId = typeof msg?.media_group_id === "string" && msg.media_group_id ? msg.media_group_id : null;
+    if (groupId && typeof msg?.message_id === "number") {
+      return await this.handleAlbumUpdate(eventKey, link, chat, msg, groupId);
     }
     const command = parseChatCommand(text);
     const bot = command ? null : await this.ensureBot();
@@ -2232,6 +2468,51 @@ var TelegramRelay = class {
     if (command) {
       await this.handleChatCommand(link, command, chat);
       return json({ ok: true, handled: "chat_command" });
+    }
+    if (accepted.queued) this.wakeOnInbound(link);
+    return json({ ok: true, queued: accepted.queued });
+  }
+  /**
+   * Album webhook: the first item of a media_group_id creates one queue row
+   * (carrying the album meta); later items within the quiet window are
+   * appended to that row. Duplicate message ids and expired windows are
+   * handled here too.
+   */
+  async handleAlbumUpdate(eventKey, link, chat, msg, groupId) {
+    const dup = /* @__PURE__ */ __name(() => json({ ok: true, duplicate: true }), "dup");
+    const enteredAt = Date.now();
+    const messageId = String(msg.message_id);
+    const msgKey = `msg:${chat}:${messageId}`;
+    const item = extractAlbumItem(msg);
+    if (!item) return json({ ok: true, dropped: "empty_album_item" });
+    if (await this.store.hasSeen(msgKey)) return dup();
+    if (!await this.store.claimSeen(msgKey)) return dup();
+    const album = await this.store.findAlbumByGroupId(link.link_id, chat, groupId);
+    if (album && Date.now() < album.meta.ready_at_ms) {
+      if (!await this.store.claimUpdate(eventKey, link.link_id, chat)) return dup();
+      if (!await this.store.appendAlbumItem(link.link_id, chat, groupId, item)) {
+        return json({ ok: true, dropped: "album_missing" });
+      }
+      return json({ ok: true, queued: false });
+    }
+    const media = tgMedia(msg);
+    const text = typeof msg.text === "string" ? msg.text : typeof msg.caption === "string" ? msg.caption : "";
+    const bot = await this.ensureBot();
+    const row = telegramQueueRow(link.link_id, bot ? String(bot.id) : "", chat, {
+      id: messageId,
+      text,
+      ts: typeof msg.date === "number" ? msg.date : Math.floor(Date.now() / 1e3),
+      media
+    });
+    if (!album) {
+      row.mediaMeta = albumMediaMetaJson(groupId, enteredAt + ALBUM_QUIET_MS, [item]);
+    }
+    const cap = Number(this.env.RATE_LIMIT_PER_MIN) || RATE_LIMIT_PER_MIN;
+    const accepted = await this.store.accept(eventKey, link, cap, row);
+    if (accepted.duplicate) return dup();
+    if (accepted.limited) {
+      console.log(JSON.stringify({ event: "ingest.rate_limited", chat, update_id: eventKey }));
+      return json({ ok: true, dropped: "rate_limited" });
     }
     if (accepted.queued) this.wakeOnInbound(link);
     return json({ ok: true, queued: accepted.queued });
@@ -2295,9 +2576,9 @@ var TelegramRelay = class {
   }
   /** Inline approve/deny tap → queue the WA reaction emoji quoting the card. */
   async handlePermissionCallback(eventKey, callback) {
-    const toast = async (text) => {
+    const toast = /* @__PURE__ */ __name(async (text) => {
       if (callback.id) await answerCallbackQuery(this.env.BOT_TOKEN, callback.id, text);
-    };
+    }, "toast");
     const match = /^perm:([0-9a-f]{12}):(once|always|reject)$/.exec(callback.data ?? "");
     if (!match) {
       if (!await this.store.claimSeen(eventKey)) return json({ ok: true, duplicate: true });
@@ -2360,10 +2641,10 @@ var TelegramRelay = class {
     const hash = await sha256Hex(presented);
     const primary = this.env.LINK_ID ?? "";
     const read = await (async () => {
-      const first = await this.store.readFeed(hash, primary, limit, timeoutSec, offset, signal);
+      const first = await this.store.readFeed(hash, primary, limit, timeoutSec, offset, signal, true);
       if (first.kind !== "unauthorized" || !secretEquals(presented, this.env.BEARER_TOKEN)) return first;
       await this.initialLink();
-      return this.store.readFeed(hash, primary, limit, timeoutSec, offset, signal);
+      return this.store.readFeed(hash, primary, limit, timeoutSec, offset, signal, true);
     })();
     if (read.kind !== "ok") {
       if (read.kind === "unauthorized") return json({ ok: false, error: "unauthorized" }, 401);
@@ -2386,21 +2667,7 @@ var TelegramRelay = class {
               value: {
                 messaging_product: "whatsapp",
                 contacts: [{ wa_id: `user:${from}` }],
-                messages: rows.map((row) => ({
-                  from: `user:${from}`,
-                  id: row.wa_message_id,
-                  timestamp: String(row.message_ts),
-                  type: "text",
-                  text: { body: row.text },
-                  ...row.context_id ? { context: { id: row.context_id } } : {},
-                  ...row.media_mime ? {
-                    media: {
-                      mime: row.media_mime,
-                      name: row.media_name,
-                      voice: row.media_voice === 1
-                    }
-                  } : {}
-                })),
+                messages: rows.map((row) => telegramFeedMessage(row, from)),
                 statuses: []
               }
             }
@@ -2410,17 +2677,34 @@ var TelegramRelay = class {
       next_offset: rows[rows.length - 1].seq
     });
   }
-  async agentMedia(id, presented) {
+  async agentMedia(id, presented, attachmentId = null) {
     const link = await this.feedLink(presented);
     if (!link) return json({ ok: false, error: "unauthorized" }, 401);
     const row = id ? await this.store.byMessageId(id, link.link_id) : null;
-    if (!row?.media_meta || !row.media_mime) {
+    if (!row?.media_meta) {
       return agentError(404, 131026, "Media not found", "No attachment is queued for this message id");
     }
+    const parts = readTelegramAlbumParts(row.media_meta);
     let fileRef;
-    try {
-      fileRef = JSON.parse(row.media_meta).file_id;
-    } catch {
+    let mime = row.media_mime ?? void 0;
+    if (parts) {
+      if (parts.open) {
+        return agentError(404, 131026, "Media not found", "Album is still being collected");
+      }
+      const item = attachmentId === null ? parts.primary : parts.attachments.find((candidate) => candidate.message_id === attachmentId) ?? null;
+      if (!item) {
+        return agentError(404, 131026, "Media not found", "Attachment not found");
+      }
+      fileRef = item.file_id ?? void 0;
+      mime = item.mime ?? mime;
+    } else {
+      if (attachmentId !== null) {
+        return agentError(404, 131026, "Media not found", "No attachment for that message");
+      }
+      try {
+        fileRef = JSON.parse(row.media_meta).file_id;
+      } catch {
+      }
     }
     if (!fileRef) {
       return agentError(404, 131026, "Media not found", "Attachment handle is unreadable");
@@ -2447,7 +2731,7 @@ var TelegramRelay = class {
       );
     }
     return new Response(res.body, {
-      headers: { "Content-Type": row.media_mime, "Cache-Control": "private, no-store" }
+      headers: { "Content-Type": mime ?? "application/octet-stream", "Cache-Control": "private, no-store" }
     });
   }
   async agentSend(body, presented) {
@@ -2539,8 +2823,8 @@ var TelegramRelay = class {
       }
       console.log(JSON.stringify({ event: "perm.sent", link_id: linkId, request_id: permRequestId }));
     }
-    if (!await this.progress(linkId, target, null)) {
-      this.ctx.waitUntil(this.progress(linkId, target, null).catch(() => false));
+    if (!await this.clearPlaceholders(linkId, target)) {
+      this.ctx.waitUntil(this.clearPlaceholders(linkId, target).catch(() => false));
     }
     return json({
       messaging_product: "whatsapp",
@@ -2578,17 +2862,21 @@ var TelegramRelay = class {
     const progress = typeof body.opengitcode_progress === "string" ? body.opengitcode_progress.trim().slice(0, 2e3) : "";
     const clean = progress.replace(/`([^`\n]*)`/g, (_m, inner) => `\`${inner.replace(/__/g, "_")}\``);
     const frame = clearing ? null : withAgentMark(clean || "Working\u2026");
-    if (!await this.progress(linkId, row.chat_jid, frame)) {
+    if (!await this.progress(linkId, row.chat_jid, frame, messageId)) {
       return agentError(503, 131016, "Not accepted for delivery", "progress update busy", { "Retry-After": "1" });
     }
     return json({ success: true });
   }
   /**
-   * One progress bubble per link, guarded by a D1 lease so parallel frames
+   * One progress bubble per prompt, guarded by a D1 lease so parallel frames
    * ("Received" + first "Working") cannot race into two bubbles. frame=null
    * clears; staleBefore skips rows another sweep is already expiring.
+   *
+   * promptTs is the prompt wamid. When a new prompt starts, any still-open
+   * bubble for an older prompt is deleted and closed, so a failed final clear
+   * cannot strand a draft that the next prompt reuses.
    */
-  async progress(linkId, chat, frame, staleBefore) {
+  async progress(linkId, chat, frame, promptTs = "", staleBefore) {
     const key = `progress:${linkId}`;
     let owner = "";
     for (let attempt = 0; attempt < (staleBefore === void 0 ? 9 : 1); attempt++) {
@@ -2599,8 +2887,18 @@ var TelegramRelay = class {
     }
     if (!owner) return false;
     try {
-      const existing = await this.store.getPlaceholder(linkId, "");
       const now = Date.now();
+      if (frame !== null && promptTs) {
+        const others = (await this.store.listPlaceholders(linkId)).filter(
+          (row) => row.prompt_ts !== promptTs && row.message_id !== null && row.closed_at === null
+        );
+        for (const row of others) {
+          const removed = await deleteMessage(this.env.BOT_TOKEN, row.chat_jid, Number(row.message_id), 0);
+          if (!removed.ok && !(removed.status === 400 && /not found/i.test(removed.description ?? ""))) continue;
+          await this.store.setProgress(row.link_id, owner, row.chat_jid, null, "", now, row.prompt_ts);
+        }
+      }
+      const existing = await this.store.getPlaceholder(linkId, promptTs);
       if (staleBefore !== void 0 && (!existing?.message_id || existing.last_seen_at > staleBefore)) return false;
       if (existing?.closed_at && now - existing.closed_at < PLACEHOLDER_QUIET_MS) return true;
       if (frame === null || existing?.message_id && existing.chat_jid !== chat) {
@@ -2609,15 +2907,15 @@ var TelegramRelay = class {
           if (!removed.ok && !(removed.status === 400 && /not found/i.test(removed.description ?? ""))) return false;
         }
         const closedAt = Date.now();
-        const saved2 = await this.store.setProgress(linkId, owner, chat, null, "", closedAt);
+        const saved2 = await this.store.setProgress(linkId, owner, chat, null, "", closedAt, promptTs);
         if (!saved2 || frame === null) return saved2;
       }
       const nextFrame = frame;
       const ttl = Number(this.env.PLACEHOLDER_TTL_MS) || PLACEHOLDER_TTL_MS;
-      const save = (id) => {
+      const save = /* @__PURE__ */ __name((id) => {
         const at = Date.now();
-        return this.store.setProgress(linkId, owner, chat, id, nextFrame, at);
-      };
+        return this.store.setProgress(linkId, owner, chat, id, nextFrame, at, promptTs);
+      }, "save");
       if (existing?.message_id && existing.chat_jid === chat) {
         if (existing.last_text === nextFrame) {
           if (now - existing.last_edit_at >= Math.min(6e4, ttl / 2)) await save(existing.message_id);
@@ -2635,6 +2933,32 @@ var TelegramRelay = class {
       const saved = await save(String(created.message_id)).catch(() => false);
       if (!saved) await deleteMessage(this.env.BOT_TOKEN, chat, created.message_id, 0);
       return saved;
+    } finally {
+      await this.store.releaseLease(key, owner);
+    }
+  }
+  /** Close every open draft for a link/chat (used when a final reply lands). */
+  async clearPlaceholders(linkId, chat) {
+    const key = `progress:${linkId}`;
+    let owner = "";
+    for (let attempt = 0; attempt < 9; attempt++) {
+      if (attempt) await wait2(150 * attempt);
+      owner = randomHex(6);
+      if (await this.store.acquireLease(key, owner, PROGRESS_LEASE_MS)) break;
+      owner = "";
+    }
+    if (!owner) return false;
+    try {
+      const rows = (await this.store.listPlaceholders(linkId)).filter(
+        (row) => row.message_id !== null && row.chat_jid === chat && row.closed_at === null
+      );
+      let ok = true;
+      for (const row of rows) {
+        const removed = await deleteMessage(this.env.BOT_TOKEN, row.chat_jid, Number(row.message_id), 0);
+        if (!removed.ok && !(removed.status === 400 && /not found/i.test(removed.description ?? ""))) ok = false;
+        await this.store.setProgress(row.link_id, owner, row.chat_jid, null, "", Date.now(), row.prompt_ts);
+      }
+      return ok;
     } finally {
       await this.store.releaseLease(key, owner);
     }
@@ -2799,7 +3123,7 @@ var TelegramRelay = class {
       }
       for (const entry of await this.store.expiredProgress(now, 3, progressTtl)) {
         if (Date.now() - now >= SWEEP_BUDGET_MS) break;
-        if (await this.progress(entry.link_id, entry.chat_jid, null, now)) placeholdersExpired++;
+        if (await this.progress(entry.link_id, entry.chat_jid, null, entry.prompt_ts)) placeholdersExpired++;
       }
       for (const { link_id: linkId, chat_jid: chat, auto_wake: autoWake, attempts } of pending) {
         if (Date.now() - now >= SWEEP_BUDGET_MS) break;
@@ -2854,7 +3178,11 @@ var index_default = {
           return agentError(400, 131009, "Missing or malformed required fields", "GET is required for /agent/v1/media/:id");
         }
         const mediaId = decodeURIComponent(url.pathname.slice("/agent/v1/media/".length));
-        return await relay.agentMedia(mediaId, presentedBearer(url, req));
+        return await relay.agentMedia(
+          mediaId,
+          presentedBearer(url, req),
+          url.searchParams.get("file")
+        );
       }
       if (!FEED_ROUTES.has(url.pathname) && !authorized(url, req, env)) {
         return json({ ok: false, error: "unauthorized" }, 401);
@@ -2949,3 +3277,4 @@ var index_default = {
 export {
   index_default as default
 };
+//# sourceMappingURL=index.js.map
