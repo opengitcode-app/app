@@ -145653,6 +145653,10 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       if (operationId && previous === operationId) {
         return json({ ok: true, operation_id: operationId });
       }
+      const existing = this.bindFor(linkId);
+      if (operationId && existing.welcomeName && existing.welcomeName === workspaceName && existing.welcomeConnectionId === (connectionId ?? existing.welcomeConnectionId) && existing.welcomeAttemptAt != null && Date.now() - existing.welcomeAttemptAt < 2 * 6e4) {
+        return json({ ok: true, operation_id: operationId, already_bound: true });
+      }
       const target = linkId ?? this.primaryLinkId();
       if (target) {
         await this.cancelPendingWake(target);
@@ -145672,6 +145676,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       welcomePending: true,
       welcomeName: workspaceName ?? "",
       welcomeConnectionId: connectionId ?? "",
+      welcomeAttemptAt: now,
       operationId: operationId ?? null
     };
     await this.loadAgentChats();
@@ -145693,6 +145698,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
         welcomePending: true,
         bindOperationId: operationId ?? null,
         welcomeName: workspaceName ?? "",
+        welcomeAttemptAt: now,
         welcomeLinkId: linkId ?? "",
         welcomeConnectionId: connectionId ?? ""
       } : {},
@@ -145717,7 +145723,11 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       await this.loadAgentChats();
       const linkId = key === "_" ? void 0 : key;
       const agentChatJid = linkId ? this.agentChats[linkId]?.jid ?? null : await this.ctx.storage.get("agentChatJid");
-      const sent = await this.sendText(welcomeMessage(entry.welcomeName), agentChatJid ?? void 0, 0);
+      const sent = await this.sendText(
+        withAgentMark(welcomeMessage(entry.welcomeName)),
+        agentChatJid ?? void 0,
+        0
+      );
       if (!sent.ok) {
         this.log("welcome.failed", { error: sent.error });
         return;
@@ -146674,6 +146684,7 @@ This page refreshes every 15 s for a fresh QR.</p>
     const id = generateMessageIDV2(sock.user?.id);
     this.sentIds.add(id);
     this.pendingSendIds.add(id);
+    await this.rememberSent(id, jid).catch((error) => this.log("send.persist_failed", String(error)));
     const started = Date.now();
     const sending = Promise.resolve().then(() => sock.sendMessage(jid, { text, ...edit ? { edit } : {} }, { messageId: id }));
     let result;
@@ -146690,7 +146701,6 @@ This page refreshes every 15 s for a fresh QR.</p>
         this.log("send.timeout", { ms: Date.now() - started, edit: Boolean(edit) });
         return { ok: false, status: 504, error: "send timed out" };
       }
-      this.sentIds.delete(id);
       this.settleSend(id);
       return { ok: false, status: 503, error: String(error) };
     }
