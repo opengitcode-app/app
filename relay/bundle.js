@@ -145700,8 +145700,12 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       operationId: operationId ?? null
     };
     await this.loadAgentChats();
-    if (linkId && renameChat && repoName) this.agentChatRenames[linkId] = repoName;
-    await this.ctx.storage.put("agentChatRenames", this.agentChatRenames);
+    if (linkId) {
+      if (renameChat && repoName) this.agentChatRenames[linkId] = repoName;
+      await this.ctx.storage.put("agentChatRenames", this.agentChatRenames);
+    } else if (renameChat && repoName) {
+      this.agentChatName = repoName;
+    }
     await this.armAt(now + 1e3);
     const existing = linkId ? this.agentChats[linkId]?.jid : await this.ctx.storage.get("agentChatJid");
     const shouldRename = Boolean(repoName) && Boolean(existing);
@@ -145974,7 +145978,9 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     if (!ownerRows.length) return false;
     const state = await this.loadAutoWake(linkId);
     if (Date.now() < state.pendingUntil) return true;
-    if (await this.ctx.storage.get(`pendingWake:${linkId}`)) return false;
+    if (await this.ctx.storage.get(`pendingWake:${linkId}`)) {
+      return true;
+    }
     const result = await this.applyPower("auto_wake", crypto.randomUUID(), 1, linkId);
     const { edge } = result.body;
     this.log("auto_wake.result", {
@@ -145990,6 +145996,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       await this.armAt(Date.now() + WAKE_RETRY_MS);
       return true;
     }
+    if (edge?.state === "available") return true;
     const alreadyWaking = edge?.already === true && edge?.state !== "available";
     const waking = result.status === 429 && edge?.error === "wake_throttled";
     if (!(result.status === 202 || alreadyWaking || waking)) return false;
@@ -146790,7 +146797,7 @@ This page refreshes every 15 s for a fresh QR.</p>
    */
   async refreshChatList(force, minIntervalMs) {
     const now = Date.now();
-    if (!force && now - this.lastChatListSync < minIntervalMs) {
+    if (now - this.lastChatListSync < minIntervalMs) {
       return await this.loadChatList() ?? { fetchedAt: now, chats: [] };
     }
     this.lastChatListSync = now;
