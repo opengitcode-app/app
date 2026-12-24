@@ -144998,7 +144998,7 @@ function parseChatCommand(text) {
   }
 }
 __name(parseChatCommand, "parseChatCommand");
-var InboundQueue = class {
+var InboundQueue = class _InboundQueue {
   // The agent feed reads this queue directly over /agent/v1/updates; the
   // Supabase mirror (wa_relay_inbox) was removed with the Phase 9 D9 decision
   // and its flush path is gone — no external writes, retention by curation.
@@ -145230,20 +145230,41 @@ ${label}` : label;
       nowMs
     ).toArray()[0]?.seq ?? null;
   }
+  static ROW_FIELDS = "seq, account, link_id, chat_jid, wa_message_id, text, message_ts, media_mime, media_name, media_voice, media_meta";
   /** Rows after a cursor, oldest first — the Agent Platform updates feed, scoped to one link. */
   after(seq, limit, linkId, nowMs = Date.now()) {
     const barrier = this.openGroupSeq(linkId, nowMs);
-    const fields = "seq, account, wa_message_id, text, message_ts, media_mime, media_name, media_voice, media_meta";
     return barrier === null ? this.storage.sql.exec(
-      `SELECT ${fields} FROM inbound_message WHERE seq > ? AND link_id = ? ORDER BY seq LIMIT ?`,
+      `SELECT ${_InboundQueue.ROW_FIELDS} FROM inbound_message WHERE seq > ? AND link_id = ? ORDER BY seq LIMIT ?`,
       seq,
       linkId ?? "",
       limit
     ).toArray() : this.storage.sql.exec(
-      `SELECT ${fields} FROM inbound_message WHERE seq > ? AND link_id = ? AND seq < ? ORDER BY seq LIMIT ?`,
+      `SELECT ${_InboundQueue.ROW_FIELDS} FROM inbound_message WHERE seq > ? AND link_id = ? AND seq < ? ORDER BY seq LIMIT ?`,
       seq,
       linkId ?? "",
       barrier,
+      limit
+    ).toArray();
+  }
+  afterFeed(starts, limit, nowMs = Date.now()) {
+    if (!starts.length) return [];
+    const clauses = [];
+    const params = [];
+    for (const { linkId, after } of starts) {
+      const barrier = this.openGroupSeq(linkId, nowMs);
+      if (barrier === null) {
+        clauses.push("(link_id = ? AND seq > ?)");
+        params.push(linkId, after);
+      } else {
+        clauses.push("(link_id = ? AND seq > ? AND seq < ?)");
+        params.push(linkId, after, barrier);
+      }
+    }
+    return this.storage.sql.exec(
+      `SELECT ${_InboundQueue.ROW_FIELDS} FROM inbound_message
+       WHERE ${clauses.join(" OR ")} ORDER BY seq LIMIT ?`,
+      ...params,
       limit
     ).toArray();
   }
@@ -145252,12 +145273,30 @@ ${label}` : label;
     const row = linkId ? this.storage.sql.exec("SELECT max(seq) AS m FROM inbound_message WHERE link_id = ?", linkId).toArray() : this.storage.sql.exec("SELECT max(seq) AS m FROM inbound_message").toArray();
     return row[0]?.m ?? 0;
   }
+  maxFeedSeq(linkIds) {
+    if (!linkIds.length) return 0;
+    const placeholders = linkIds.map(() => "?").join(", ");
+    const row = this.storage.sql.exec(
+      `SELECT max(seq) AS m FROM inbound_message WHERE link_id IN (${placeholders})`,
+      ...linkIds
+    ).toArray();
+    return row[0]?.m ?? 0;
+  }
   /** Latest row for a wamid, for read receipts (manual §3), scoped to one link. */
   byMessageId(id, linkId) {
     return this.storage.sql.exec(
-      "SELECT chat_jid, seq FROM inbound_message WHERE wa_message_id = ? AND link_id = ? ORDER BY seq DESC LIMIT 1",
+      "SELECT chat_jid, seq, link_id FROM inbound_message WHERE wa_message_id = ? AND link_id = ? ORDER BY seq DESC LIMIT 1",
       id,
       linkId ?? ""
+    ).toArray()[0];
+  }
+  byMessageIdIn(id, linkIds) {
+    if (!linkIds.length) return void 0;
+    const placeholders = linkIds.map(() => "?").join(", ");
+    return this.storage.sql.exec(
+      `SELECT chat_jid, seq, link_id FROM inbound_message WHERE wa_message_id = ? AND link_id IN (${placeholders}) ORDER BY seq DESC LIMIT 1`,
+      id,
+      ...linkIds
     ).toArray()[0];
   }
   mediaById(id, linkId) {
@@ -145265,6 +145304,15 @@ ${label}` : label;
       "SELECT media_mime, media_meta FROM inbound_message WHERE wa_message_id = ? AND link_id = ? AND media_meta IS NOT NULL AND media_mime IS NOT NULL ORDER BY seq DESC LIMIT 1",
       id,
       linkId ?? ""
+    ).toArray()[0];
+  }
+  mediaByIdIn(id, linkIds) {
+    if (!linkIds.length) return void 0;
+    const placeholders = linkIds.map(() => "?").join(", ");
+    return this.storage.sql.exec(
+      `SELECT media_mime, media_meta FROM inbound_message WHERE wa_message_id = ? AND link_id IN (${placeholders}) AND media_meta IS NOT NULL AND media_mime IS NOT NULL ORDER BY seq DESC LIMIT 1`,
+      id,
+      ...linkIds
     ).toArray()[0];
   }
   /** Rows no poller has received and no notice has covered — one link's auto-notice candidates. */
@@ -145620,23 +145668,26 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     this.linksLoaded = true;
   }
   /**
-   * Resolve a feed-route bearer to exactly one link. Exact hash match first
-   * (Edge mints a unique bearer per feed); before the first sync, the deployed
-   * BEARER_TOKEN is the primary feed's bearer (adopted and first-feed Workers).
+   * Resolve a feed-route bearer to its authorized links. Exact hash match
+   * first (Edge mints one bearer per feed; multiple links may share it);
+   * before the first sync, the deployed BEARER_TOKEN is the primary feed's
+   * bearer (adopted and first-feed Workers).
    */
-  async feedLink(presented) {
+  async feedAuth(presented) {
     if (!presented) return null;
     await this.loadLinks();
     const hash = await sha256Hex(presented);
-    const matches = Object.entries(this.links).filter(([, link]) => link.bearerHash === hash);
-    if (matches.length) {
-      const primary = this.primaryLinkId();
-      return matches.find(([id]) => id === primary)?.[0] ?? matches[0][0];
+    let links = Object.entries(this.links).filter(([, link]) => link.bearerHash === hash).map(([id]) => id);
+    if (!links.length && this.linksVersion === 0 && !Object.keys(this.links).length && await sha256Hex(this.env.BEARER_TOKEN ?? "") === hash) {
+      const primary2 = this.primaryLinkId();
+      if (primary2) links = [primary2];
     }
-    if (this.linksVersion === 0 && !Object.keys(this.links).length && await sha256Hex(this.env.BEARER_TOKEN ?? "") === hash) {
-      return this.primaryLinkId();
+    if (!links.length) return null;
+    const primary = this.primaryLinkId();
+    if (links.length > 1 && primary && links.includes(primary)) {
+      links = [primary, ...links.filter((id) => id !== primary)];
     }
-    return null;
+    return { links, key: links.length === 1 ? links[0] : `feed:${hash}` };
   }
   /** Inbound chats route to their registered link; unlinked groups are ignored. */
   routableLink(chat) {
@@ -145645,7 +145696,10 @@ var WhatsSession = class _WhatsSession extends DurableObject {
   }
   invalidatePoll(linkId) {
     const key = linkId ?? this.primaryLinkId();
-    if (key) this.pollGen[key] = (this.pollGen[key] ?? 0) + 1;
+    if (!key) return;
+    this.pollGen[key] = (this.pollGen[key] ?? 0) + 1;
+    const hash = this.links[key]?.bearerHash;
+    if (hash) this.pollGen[`feed:${hash}`] = (this.pollGen[`feed:${hash}`] ?? 0) + 1;
   }
   /** Persisted auto-wake markers per link survive DO eviction; cached per instance. */
   async loadAutoWake(linkId) {
@@ -145978,9 +146032,7 @@ var WhatsSession = class _WhatsSession extends DurableObject {
     if (!ownerRows.length) return false;
     const state = await this.loadAutoWake(linkId);
     if (Date.now() < state.pendingUntil) return true;
-    if (await this.ctx.storage.get(`pendingWake:${linkId}`)) {
-      return true;
-    }
+    if (await this.ctx.storage.get(`pendingWake:${linkId}`)) return false;
     const result = await this.applyPower("auto_wake", crypto.randomUUID(), 1, linkId);
     const { edge } = result.body;
     this.log("auto_wake.result", {
@@ -145996,7 +146048,6 @@ var WhatsSession = class _WhatsSession extends DurableObject {
       await this.armAt(Date.now() + WAKE_RETRY_MS);
       return true;
     }
-    if (edge?.state === "available") return true;
     const alreadyWaking = edge?.already === true && edge?.state !== "available";
     const waking = result.status === 429 && edge?.error === "wake_throttled";
     if (!(result.status === 202 || alreadyWaking || waking)) return false;
@@ -147048,58 +147099,88 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
   static NOTICE_LISTEN_MS = 6e4;
   /** GET /agent/v1/updates — long-poll inbound feed as Cloud-API-shaped webhook JSON. */
   async agentUpdates(limit, timeoutSec, offset, presented) {
-    const linkId = await this.feedLink(presented ?? null);
-    if (!linkId) return json({ ok: false, error: "unauthorized" }, 401);
-    this.lastPollAt[linkId] = Date.now();
+    const auth = await this.feedAuth(presented ?? null);
+    if (!auth) return json({ ok: false, error: "unauthorized" }, 401);
+    const now = Date.now();
+    for (const linkId of auth.links) {
+      this.lastPollAt[linkId] = now;
+      this.wakePendingUntil[linkId] = 0;
+      this.pollInFlight.add(linkId);
+    }
     await this.ensureSocket();
-    this.wakePendingUntil[linkId] = 0;
-    this.pollInFlight.add(linkId);
     try {
-      return await this.updatesLoop(linkId, limit, timeoutSec, offset);
+      return await this.updatesLoop(auth.links, auth.key, limit, timeoutSec, offset);
     } finally {
-      this.pollInFlight.delete(linkId);
+      for (const linkId of auth.links) this.pollInFlight.delete(linkId);
     }
   }
-  async updatesLoop(linkId, limit, timeoutSec, offset) {
+  async updatesLoop(links, pollKey, limit, timeoutSec, offset) {
     await this.loadBinds();
-    const poll = this.pollGen[linkId] = (this.pollGen[linkId] ?? 0) + 1;
-    const entry = this.bindFor(linkId);
-    const bindActive = entry.bindCursor !== null && entry.boundAt > 0 && Date.now() - entry.boundAt < BIND_CURSOR_GRACE_MS;
-    let bindCursor = bindActive ? entry.bindCursor : null;
-    let cursor = bindActive ? entry.bindCursor : offset === null ? this.inbound.maxSeq(linkId) : Math.max(offset, 0);
+    const poll = this.pollGen[pollKey] = (this.pollGen[pollKey] ?? 0) + 1;
+    const fallback = offset === null ? this.inbound.maxFeedSeq(links) : Math.max(offset, 0);
+    const cursors = /* @__PURE__ */ new Map();
+    const bindCursors = /* @__PURE__ */ new Map();
+    for (const linkId of links) {
+      const entry = this.bindFor(linkId);
+      const bindActive = entry.bindCursor !== null && entry.boundAt > 0 && Date.now() - entry.boundAt < BIND_CURSOR_GRACE_MS;
+      bindCursors.set(linkId, bindActive ? entry.bindCursor : null);
+      cursors.set(linkId, bindActive ? entry.bindCursor : fallback);
+    }
     const cap = limit <= 0 ? 50 : Math.min(limit, 100);
     const deadline = Date.now() + Math.min(Math.max(timeoutSec, 0), 25) * 1e3;
     const readRows = /* @__PURE__ */ __name(async () => {
-      const barrier = this.inbound.openGroupSeq(linkId);
-      if (barrier !== null && cursor >= barrier) {
-        cursor = barrier - 1;
-        if (bindActive && bindCursor !== null && bindCursor >= barrier && poll === this.pollGen[linkId]) {
-          bindCursor = barrier - 1;
-          this.binds[linkId] = { ...entry, bindCursor };
-          await this.persistBinds();
+      const starts = [];
+      let changed = false;
+      for (const linkId of links) {
+        let after = cursors.get(linkId);
+        const bindCursor = bindCursors.get(linkId) ?? null;
+        const barrier = this.inbound.openGroupSeq(linkId);
+        if (barrier !== null && after >= barrier) {
+          after = barrier - 1;
+          cursors.set(linkId, after);
+          if (bindCursor !== null && bindCursor >= barrier && poll === this.pollGen[pollKey]) {
+            const entry = this.bindFor(linkId);
+            this.binds[linkId] = { ...entry, bindCursor: after };
+            bindCursors.set(linkId, after);
+            changed = true;
+          }
         }
+        starts.push({ linkId, after });
       }
-      return this.inbound.after(cursor, cap, linkId);
+      const found = this.inbound.afterFeed(starts, cap);
+      if (changed) await this.persistBinds();
+      return found;
     }, "readRows");
     let rows = await readRows();
     while (!rows.length && Date.now() < deadline) {
-      if (poll !== this.pollGen[linkId]) {
+      if (poll !== this.pollGen[pollKey]) {
         return agentError(409, 1752041, "A newer poll replaced this one", "Run one poll at a time for each agent");
       }
       await new Promise((resolve) => setTimeout(resolve, 500));
       rows = await readRows();
     }
-    if (poll !== this.pollGen[linkId]) {
+    if (poll !== this.pollGen[pollKey]) {
       return agentError(409, 1752041, "A newer poll replaced this one", "Run one poll at a time for each agent");
     }
     if (!rows.length) return new Response(null, { status: 204 });
-    if (bindActive) {
-      this.binds[linkId] = { ...entry, bindCursor: null };
-      await this.persistBinds();
-      if (linkId === this.primaryLinkId()) {
-        await this.ctx.storage.delete("bindCursor");
+    const lastSeq = rows[rows.length - 1].seq;
+    const primaryLinkId = this.primaryLinkId();
+    let cleared = false;
+    let primaryCleared = false;
+    for (const linkId of links) {
+      const bindCursor = bindCursors.get(linkId) ?? null;
+      if (bindCursor !== null && lastSeq >= bindCursor) {
+        const entry = this.bindFor(linkId);
+        this.binds[linkId] = { ...entry, bindCursor: null };
+        bindCursors.set(linkId, null);
+        cleared = true;
+        if (linkId === primaryLinkId) primaryCleared = true;
+        this.log("bind.cursor_consumed", { cursor: bindCursor, linkId });
       }
-      this.log("bind.cursor_consumed", { cursor, linkId });
+    }
+    if (cleared) {
+      await this.persistBinds();
+      if (primaryCleared) await this.ctx.storage.delete("bindCursor");
     }
     this.inbound.markNotified(rows.map((row) => row.seq));
     const account = rows[0].account.split("@")[0];
@@ -147114,20 +147195,24 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
               value: {
                 messaging_product: "whatsapp",
                 contacts: [{ wa_id: `user:${account}` }],
-                messages: rows.map((row) => waFeedMessage(row, account)),
+                messages: rows.map((row) => {
+                  const from = row.account.split("@")[0];
+                  const message = waFeedMessage(row, from);
+                  return links.length > 1 ? { ...message, linkId: row.link_id } : message;
+                }),
                 statuses: []
               }
             }
           ]
         }
       ],
-      next_offset: rows[rows.length - 1].seq
+      next_offset: lastSeq
     });
   }
   async agentMedia(id, presented, attachmentId = null) {
-    const linkId = await this.feedLink(presented ?? null);
-    if (!linkId) return json({ ok: false, error: "unauthorized" }, 401);
-    const row = id ? this.inbound.mediaById(id, linkId) : void 0;
+    const auth = await this.feedAuth(presented ?? null);
+    if (!auth) return json({ ok: false, error: "unauthorized" }, 401);
+    const row = id ? this.inbound.mediaByIdIn(id, auth.links) : void 0;
     if (!row?.media_meta || !row.media_mime) {
       return agentError(404, 131026, "Media not found", "No attachment is queued for this message id");
     }
@@ -147189,8 +147274,8 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
   }
   /** POST /agent/v1/messages — send text inside the feed's link chat; to must be user:<digits>. */
   async agentSend(body, presented) {
-    const linkId = await this.feedLink(presented ?? null);
-    if (!linkId) return json({ ok: false, error: "unauthorized" }, 401);
+    const auth = await this.feedAuth(presented ?? null);
+    if (!auth) return json({ ok: false, error: "unauthorized" }, 401);
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return agentError(400, 131009, "Missing or malformed required fields", "Request body must be a JSON object");
     }
@@ -147210,6 +147295,19 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
       return agentError(400, 131009, "Missing or malformed required fields", 'text.body is required when type="text"');
     }
     if (text.length > 4096) return agentError(400, 100, "text.body");
+    const rawLink = body.linkId ?? body.link_id;
+    if (rawLink !== void 0 && (typeof rawLink !== "string" || !rawLink.trim())) {
+      return agentError(400, 131009, "Missing or malformed required fields", 'Field "linkId" must be a link id string');
+    }
+    const requestedLink = typeof rawLink === "string" ? rawLink.trim() : void 0;
+    if (requestedLink && !auth.links.includes(requestedLink)) {
+      return agentError(
+        403,
+        131005,
+        "The link is not authorized for this feed",
+        `Field "linkId" must name a link in the bearer's feed`
+      );
+    }
     const participant = body.to === void 0 ? null : parseUserParticipant(body.to);
     if (body.to !== void 0 && !participant) {
       return agentError(
@@ -147233,13 +147331,30 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
     await this.loadAgentChats();
     const self2 = this.selfDigits();
     const replyTo = body.context?.message_id;
-    const quoted = typeof replyTo === "string" ? this.inbound.byMessageId(replyTo, linkId) : void 0;
+    const quoted = typeof replyTo === "string" ? this.inbound.byMessageIdIn(replyTo, auth.links) : void 0;
     if (typeof replyTo === "string" && !quoted) {
       return agentError(
         400,
         131009,
         "Missing or malformed required fields",
         'Field "context.message_id" must be a wamid issued to this feed'
+      );
+    }
+    const linkId = requestedLink ?? quoted?.link_id ?? (auth.links.length === 1 ? auth.links[0] : void 0);
+    if (!linkId) {
+      return agentError(
+        403,
+        131005,
+        "The target link is ambiguous on a shared feed",
+        'Send "linkId" or quote a message from the target link'
+      );
+    }
+    if (quoted && quoted.link_id !== linkId) {
+      return agentError(
+        403,
+        131005,
+        "The link does not match the quoted message",
+        `Field "linkId" must match the quoted message's link`
       );
     }
     const linkChat = this.agentChats[linkId]?.jid ?? void 0;
@@ -147337,8 +147452,8 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
   }
   /** POST /agent/v1/statuses — read receipt, typing indicator, or prompt completion. */
   async agentStatus(body, presented) {
-    const linkId = await this.feedLink(presented ?? null);
-    if (!linkId) return json({ ok: false, error: "unauthorized" }, 401);
+    const auth = await this.feedAuth(presented ?? null);
+    if (!auth) return json({ ok: false, error: "unauthorized" }, 401);
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return agentError(400, 131009, "Missing or malformed required fields", "Request body must be a JSON object");
     }
@@ -147357,10 +147472,11 @@ Send prompts, /wake and /sleep there \u2014 it's the only channel the agent watc
       return agentError(400, 131009, "Missing or malformed required fields", 'typing_indicator.type must be "text"');
     }
     const progress = typeof body.opengitcode_progress === "string" ? body.opengitcode_progress.trim().slice(0, 2e3) : void 0;
-    const row = this.inbound.byMessageId(messageId, linkId);
+    const row = this.inbound.byMessageIdIn(messageId, auth.links);
     if (!row) {
       return agentError(400, 131009, "Missing or malformed required fields", 'Field "message_id" must be a wamid issued by this platform');
     }
+    const linkId = row.link_id;
     if (body.opengitcode_progress === null) {
       await this.serializeTyping(linkId, () => this.finishTypingTurn(linkId, messageId, row.seq));
       return json({ success: true });
