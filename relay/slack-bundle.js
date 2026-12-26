@@ -1,6 +1,3 @@
-var __defProp = Object.defineProperty;
-var __name = (target, value) => __defProp(target, "name", { value, configurable: true });
-
 // ../shared/src/schema.ts
 var QUEUE_COLUMNS = `seq, connection_id, link_id, account, wa_message_id, chat_jid,
   sender_id, thread_ts, text, message_ts, event_type, notified, context_id,
@@ -226,15 +223,12 @@ var LEASE_TTL_MS = 3e4;
 function resultRows(result) {
   return result?.results ?? [];
 }
-__name(resultRows, "resultRows");
 function firstRow(result) {
   return resultRows(result)[0] ?? null;
 }
-__name(firstRow, "firstRow");
 function changes(result) {
   return Number(result?.meta?.changes ?? 0);
 }
-__name(changes, "changes");
 var LINK_COLUMNS = `connection_id, link_id, feed_id, bearer_hash, chat_jid,
   auto_wake, workspace_id, owner_user_id, bind_pending, bind_expires_at, updated_at`;
 var QUEUE_COLUMNS2 = `seq, connection_id, link_id, account, wa_message_id, chat_jid,
@@ -250,12 +244,6 @@ var RelayStore = class {
     this.db = db;
     this.connectionId = connectionId;
     this.clock = clock;
-  }
-  db;
-  connectionId;
-  clock;
-  static {
-    __name(this, "RelayStore");
   }
   all(sql, ...params) {
     return this.db.prepare(sql).bind(...params).all();
@@ -1367,7 +1355,6 @@ function parseAlbumMediaMeta(raw) {
   if (!album || typeof album !== "object" || typeof album.group_id !== "string") return null;
   return album;
 }
-__name(parseAlbumMediaMeta, "parseAlbumMediaMeta");
 
 // ../shared/src/provider-store.ts
 var CURRENT_POLL = `SELECT 1 FROM relay_poll p JOIN relay_link l USING (connection_id, link_id)
@@ -1377,20 +1364,16 @@ var CURRENT_SWEEP = `EXISTS (SELECT 1 FROM relay_lock
 function wait(ms, signal) {
   if (signal.aborted) return Promise.resolve();
   return new Promise((resolve) => {
-    const done = /* @__PURE__ */ __name(() => {
+    const done = () => {
       clearTimeout(timer);
       signal.removeEventListener("abort", done);
       resolve();
-    }, "done");
+    };
     const timer = setTimeout(done, ms);
     signal.addEventListener("abort", done, { once: true });
   });
 }
-__name(wait, "wait");
 var ProviderStore = class extends RelayStore {
-  static {
-    __name(this, "ProviderStore");
-  }
   async initializeLink(linkId, hash) {
     return changes(await this.statement(
       `INSERT INTO relay_link (connection_id, link_id, bearer_hash, updated_at)
@@ -1424,10 +1407,10 @@ var ProviderStore = class extends RelayStore {
     const versionGuard = `EXISTS (SELECT 1 FROM relay_target WHERE connection_id = ?1)
       AND NOT EXISTS (SELECT 1 FROM relay_meta WHERE connection_id = ?1
         AND key = 'links_version' AND CAST(value AS INTEGER) > ?2)`;
-    const sameBind = /* @__PURE__ */ __name((incoming, current) => `${incoming}.bind_pending = 1 AND ${incoming}.chat_jid IS NULL
+    const sameBind = (incoming, current) => `${incoming}.bind_pending = 1 AND ${incoming}.chat_jid IS NULL
        AND (${incoming}.bind_expires_at IS ${current}.bind_expires_at
          OR COALESCE(${incoming}.bind_expires_at <= ${current}.bind_expires_at, 0)
-         OR ${current}.chat_jid IS NOT NULL)`, "sameBind");
+         OR ${current}.chat_jid IS NOT NULL)`;
     const chat = `CASE WHEN ${sameBind("excluded", "relay_link")}
       THEN relay_link.chat_jid ELSE excluded.chat_jid END`;
     const pending = `CASE WHEN ${sameBind("excluded", "relay_link")}
@@ -1436,14 +1419,14 @@ var ProviderStore = class extends RelayStore {
       THEN relay_link.owner_user_id ELSE excluded.owner_user_id END`;
     const expires = `CASE WHEN ${sameBind("excluded", "relay_link")}
       THEN relay_link.bind_expires_at ELSE excluded.bind_expires_at END`;
-    const changedLinks = /* @__PURE__ */ __name((filter) => `SELECT l.link_id FROM relay_link l
+    const changedLinks = (filter) => `SELECT l.link_id FROM relay_link l
       LEFT JOIN (
         SELECT value ->> 'link_id' AS link_id, value ->> 'chat_jid' AS chat_jid,
           value ->> 'bind_pending' AS bind_pending, value ->> 'bind_expires_at' AS bind_expires_at,
           value ->> 'bearer_hash' AS bearer_hash, value ->> 'feed_id' AS feed_id
         FROM json_each(?3)
       ) incoming USING (link_id)
-      WHERE l.connection_id = ?1 AND (incoming.link_id IS NULL OR (${filter}))`, "changedLinks");
+      WHERE l.connection_id = ?1 AND (incoming.link_id IS NULL OR (${filter}))`;
     const changedChat = `NOT (${sameBind("incoming", "l")}) AND incoming.chat_jid IS NOT l.chat_jid`;
     const statements = [
       this.statement(
@@ -1958,7 +1941,7 @@ var ProviderStore = class extends RelayStore {
       linkId: link.link_id,
       after: cursors.get(link.link_id)
     })));
-    const tick = /* @__PURE__ */ __name(() => this.statement(
+    const tick = () => this.statement(
       `SELECT q.* FROM relay_poll p
        JOIN relay_link l ON l.connection_id = p.connection_id AND l.link_id = p.link_id
        JOIN json_each(?5) s
@@ -1973,7 +1956,7 @@ var ProviderStore = class extends RelayStore {
       hash,
       starts,
       cap
-    ), "tick");
+    );
     const emptyNext = links.length === 1 ? cursors.get(links[0].link_id) ?? fallback : fallback;
     while (!signal.aborted) {
       const rows = resultRows(await tick().all());
@@ -1998,7 +1981,7 @@ var ProviderStore = class extends RelayStore {
     const cap = Number.isFinite(limit) && limit >= 1 ? Math.min(100, Math.floor(limit)) : 50;
     const deadline = this.clock() + Math.min(Math.max(timeout || 0, 0) * 1e3, POLL_HOLD_MS);
     let barrier = null;
-    const buildTick = /* @__PURE__ */ __name((cursorParam, barrierParam) => this.statement(
+    const buildTick = (cursorParam, barrierParam) => this.statement(
       `SELECT q.* FROM relay_poll p JOIN relay_link l USING (connection_id, link_id)
        LEFT JOIN relay_queue q ON q.connection_id = l.connection_id AND q.link_id = l.link_id
          AND q.chat_jid = l.chat_jid AND q.seq > ?5 ${barrierParam === null ? "" : "AND q.seq < ?7"}
@@ -2010,7 +1993,7 @@ var ProviderStore = class extends RelayStore {
       cursorParam,
       cap,
       ...barrierParam === null ? [] : [barrierParam]
-    ), "buildTick");
+    );
     while (!signal.aborted) {
       const link = await this.findFeed(hash, primary);
       barrier = null;
@@ -2042,7 +2025,6 @@ function secretEquals(a, b) {
   for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   return diff === 0;
 }
-__name(secretEquals, "secretEquals");
 function authorizeSweep(req, env) {
   const secret = env.SWEEP_SECRET?.trim();
   if (!secret) return false;
@@ -2050,18 +2032,15 @@ function authorizeSweep(req, env) {
   if (!header?.startsWith("Bearer ")) return false;
   return secretEquals(header.slice("Bearer ".length).trim(), secret);
 }
-__name(authorizeSweep, "authorizeSweep");
 async function sha256Hex(value) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value));
   return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
 }
-__name(sha256Hex, "sha256Hex");
 function randomHex(bytes) {
   const buf = new Uint8Array(bytes);
   crypto.getRandomValues(buf);
   return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
 }
-__name(randomHex, "randomHex");
 
 // src/inbound-queue.ts
 function parseSlackCommand(text) {
@@ -2077,18 +2056,15 @@ function parseSlackCommand(text) {
   if (trimmed === "!") return { action: "unknown", text: trimmed };
   return { action: "passthrough", text: `/${trimmed.slice(1)}` };
 }
-__name(parseSlackCommand, "parseSlackCommand");
 
 // src/slack.ts
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-__name(sleep, "sleep");
 var TEXT_LIMIT = 39e3;
 function truncateSlackText(text) {
   return text.length <= TEXT_LIMIT ? text : text.slice(0, TEXT_LIMIT - 3) + "...";
 }
-__name(truncateSlackText, "truncateSlackText");
 async function callSlack(token, method, body, maxRetries = 2) {
   for (let attempt = 0; ; attempt++) {
     let res;
@@ -2122,7 +2098,6 @@ async function callSlack(token, method, body, maxRetries = 2) {
     };
   }
 }
-__name(callSlack, "callSlack");
 async function callSlackForm(token, method, body) {
   const response = await fetch(`https://slack.com/api/${method}`, {
     method: "POST",
@@ -2142,7 +2117,6 @@ async function callSlackForm(token, method, body) {
     error: typeof data.error === "string" ? data.error : void 0
   };
 }
-__name(callSlackForm, "callSlackForm");
 async function authTest(token) {
   const r = await callSlack(token, "auth.test", {});
   if (!r.ok) return null;
@@ -2158,7 +2132,6 @@ async function authTest(token) {
     teamUrl: typeof d.url === "string" ? d.url : ""
   };
 }
-__name(authTest, "authTest");
 async function postMessage(token, channel, text, options = {}) {
   const body = {
     channel,
@@ -2168,7 +2141,6 @@ async function postMessage(token, channel, text, options = {}) {
   if (options.blocks?.length) body.blocks = options.blocks;
   return callSlack(token, "chat.postMessage", body);
 }
-__name(postMessage, "postMessage");
 async function updateMessage(token, channel, ts, text, options = {}) {
   const body = {
     channel,
@@ -2178,11 +2150,9 @@ async function updateMessage(token, channel, ts, text, options = {}) {
   if (options.blocks?.length) body.blocks = options.blocks;
   return callSlack(token, "chat.update", body);
 }
-__name(updateMessage, "updateMessage");
 async function deleteMessage(token, channel, ts) {
   return callSlack(token, "chat.delete", { channel, ts });
 }
-__name(deleteMessage, "deleteMessage");
 
 // src/media.ts
 var MAX_BYTES = 20 * 1024 * 1024;
@@ -2191,7 +2161,6 @@ function asFiles(value) {
   if (value && typeof value === "object") return [value];
   return [];
 }
-__name(asFiles, "asFiles");
 function slackMedia(files, maxBytes = MAX_BYTES) {
   const list = asFiles(files);
   const lines = [];
@@ -2220,7 +2189,6 @@ function slackMedia(files, maxBytes = MAX_BYTES) {
     lines
   };
 }
-__name(slackMedia, "slackMedia");
 function readSlackMediaMeta(raw) {
   try {
     const meta = JSON.parse(raw ?? "null");
@@ -2229,21 +2197,18 @@ function readSlackMediaMeta(raw) {
     return null;
   }
 }
-__name(readSlackMediaMeta, "readSlackMediaMeta");
 
 // src/render.ts
-var escapeSlack = /* @__PURE__ */ __name((s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;"), "escapeSlack");
+var escapeSlack = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 function waToSlackMrkdwn(md) {
   return escapeSlack(md).replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, "<$2|$1>").replace(/^#{1,6}\s+(.+)$/gm, "*$1*").replace(/^&gt;\s?/gm, "> ");
 }
-__name(waToSlackMrkdwn, "waToSlackMrkdwn");
 function withAgentMark(text) {
   if (text.includes("\u2728")) return text;
   const first = [...text][0] ?? "";
   if (first !== "`" && /[\u{2190}-\u{2BFF}\u{1F000}-\u{1FAFF}]/u.test(first)) return text;
   return text.startsWith("`") ? "`\u2728 " + text.slice(1) : "\u2728 " + text;
 }
-__name(withAgentMark, "withAgentMark");
 
 // src/slack-session.ts
 var PROGRESS_LEASE_MS = 45e3;
@@ -2263,7 +2228,6 @@ function json(data, status = 200) {
   const init = typeof status === "number" ? { status } : { status: status.status ?? 200, headers: status.headers };
   return Response.json(data, init);
 }
-__name(json, "json");
 function agentError(status, code, message, details, headers) {
   return Response.json(
     {
@@ -2278,28 +2242,23 @@ function agentError(status, code, message, details, headers) {
     { status, headers }
   );
 }
-__name(agentError, "agentError");
 function parseUserParticipant(value) {
   if (typeof value !== "string") return null;
   const match = /^user:([A-Za-z0-9_-]+)$/.exec(value);
   return match ? match[1] : null;
 }
-__name(parseUserParticipant, "parseUserParticipant");
 function isDmChannel(channel) {
   return channel.startsWith("D");
 }
-__name(isDmChannel, "isDmChannel");
 function eventThreadKey(channel, threadTs, ts) {
   const root = typeof threadTs === "string" && threadTs ? threadTs : null;
   return isDmChannel(channel) ? root : root ?? ts;
 }
-__name(eventThreadKey, "eventThreadKey");
 function interactionThreadKey(channel, messageTs, messageThreadTs) {
   const root = typeof messageThreadTs === "string" && messageThreadTs ? messageThreadTs : null;
   if (isDmChannel(channel)) return root;
   return root ?? (messageTs || null);
 }
-__name(interactionThreadKey, "interactionThreadKey");
 function powerFailureText(result) {
   const err = result.body.edge?.error ?? result.body.error;
   switch (err) {
@@ -2322,7 +2281,6 @@ function powerFailureText(result) {
       return "Couldn't start the workspace. Check the dashboard.";
   }
 }
-__name(powerFailureText, "powerFailureText");
 async function edgePower(env, action, requestId, linkId, enabled, timeout = 15e3) {
   const url = env.WA_POWER_URL;
   const target = linkId ?? env.LINK_ID;
@@ -2356,15 +2314,12 @@ async function edgePower(env, action, requestId, linkId, enabled, timeout = 15e3
     clearTimeout(timer);
   }
 }
-__name(edgePower, "edgePower");
 function wait2(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
-__name(wait2, "wait");
 function truncateSection(text) {
   return text.length <= SECTION_LIMIT ? text : text.slice(0, SECTION_LIMIT - 3) + "...";
 }
-__name(truncateSection, "truncateSection");
 function progressBlocks(text) {
   return [
     { type: "section", text: { type: "mrkdwn", text: truncateSection(text) } },
@@ -2380,15 +2335,14 @@ function progressBlocks(text) {
     }
   ];
 }
-__name(progressBlocks, "progressBlocks");
 function controlBlocks(text) {
-  const btn = /* @__PURE__ */ __name((label, value, style) => ({
+  const btn = (label, value, style) => ({
     type: "button",
     text: { type: "plain_text", text: label },
     ...style ? { style } : {},
     action_id: `oc_ctl_${value}`,
     value
-  }), "btn");
+  });
   return [
     { type: "section", text: { type: "mrkdwn", text: truncateSection(text) } },
     {
@@ -2403,7 +2357,6 @@ function controlBlocks(text) {
     }
   ];
 }
-__name(controlBlocks, "controlBlocks");
 function permissionBlocks(text, requestId) {
   return [
     { type: "section", text: { type: "mrkdwn", text: truncateSection(text) } },
@@ -2428,11 +2381,9 @@ function permissionBlocks(text, requestId) {
     }
   ];
 }
-__name(permissionBlocks, "permissionBlocks");
 function cardTextBlocks(text) {
   return [{ type: "section", text: { type: "mrkdwn", text: truncateSection(text) } }];
 }
-__name(cardTextBlocks, "cardTextBlocks");
 async function metricsGet(store) {
   const rows = await store.db.prepare("SELECT value FROM relay_meta WHERE connection_id = ? AND key = 'metrics'").bind(store.connectionId).all();
   try {
@@ -2441,13 +2392,11 @@ async function metricsGet(store) {
     return { ...EMPTY_METRICS };
   }
 }
-__name(metricsGet, "metricsGet");
 async function metricsSet(store, next) {
   await store.db.prepare(
     "INSERT INTO relay_meta (connection_id, key, value) VALUES (?, 'metrics', ?) ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value"
   ).bind(store.connectionId, JSON.stringify(next)).run();
 }
-__name(metricsSet, "metricsSet");
 async function metricsTouch(store, field, increment = false) {
   const m = await metricsGet(store);
   if (increment) {
@@ -2457,7 +2406,6 @@ async function metricsTouch(store, field, increment = false) {
   }
   await metricsSet(store, m);
 }
-__name(metricsTouch, "metricsTouch");
 async function eventIdentityGet(store) {
   const rows = await store.db.prepare("SELECT value FROM relay_meta WHERE connection_id = ? AND key = 'event_identity'").bind(store.connectionId).all();
   try {
@@ -2466,13 +2414,11 @@ async function eventIdentityGet(store) {
     return {};
   }
 }
-__name(eventIdentityGet, "eventIdentityGet");
 async function eventIdentitySet(store, next) {
   await store.db.prepare(
     "INSERT INTO relay_meta (connection_id, key, value) VALUES (?, 'event_identity', ?) ON CONFLICT(connection_id, key) DO UPDATE SET value = excluded.value"
   ).bind(store.connectionId, JSON.stringify(next)).run();
 }
-__name(eventIdentitySet, "eventIdentitySet");
 function slackQueueRow(account, chat, row) {
   return {
     account,
@@ -2488,17 +2434,11 @@ function slackQueueRow(account, chat, row) {
     mediaVoice: row.mediaVoice ? 1 : 0
   };
 }
-__name(slackQueueRow, "slackQueueRow");
 var SlackRelay = class {
   constructor(env, ctx) {
     this.env = env;
     this.ctx = ctx;
     this.store = new ProviderStore(env.RELAY_DB, env.CONNECTION_ID || env.LINK_ID || "default");
-  }
-  env;
-  ctx;
-  static {
-    __name(this, "SlackRelay");
   }
   store;
   links() {
@@ -2556,7 +2496,7 @@ var SlackRelay = class {
     }
     const eventId = typeof body.event_id === "string" ? body.event_id : "";
     if (!eventId) return json({ ok: true, ignored: "missing_event_id" });
-    const duplicate = /* @__PURE__ */ __name(() => json({ ok: true, duplicate: true }), "duplicate");
+    const duplicate = () => json({ ok: true, duplicate: true });
     const ev = body.event;
     if (!ev || typeof ev !== "object") {
       if (!await this.store.claimSeen(eventId)) return duplicate();
@@ -2595,12 +2535,23 @@ var SlackRelay = class {
       return json({ ok: true, ignored: "missing_fields" });
     }
     const isDm = ev.channel_type === "im" || isDmChannel(channel);
-    if (type === "message" && !isDm && subtype !== "thread_broadcast" && !(subtype === "file_share" && ev.thread_ts)) {
-      if (!await this.store.claimSeen(eventId)) return duplicate();
-      return json({ ok: true, ignored: "channel_message" });
+    const plainChannelMessage = type === "message" && !isDm && subtype !== "thread_broadcast" && !(subtype === "file_share" && ev.thread_ts);
+    if (plainChannelMessage) {
+      const linked = (await this.links()).some(
+        (entry) => entry.chat_jid === channel && !entry.bind_pending
+      );
+      if (!linked) {
+        if (!await this.store.claimSeen(eventId)) return duplicate();
+        console.log(JSON.stringify({ event: "ingest.dropped", chat: channel, event_id: eventId, reason: "channel_not_linked" }));
+        return json({ ok: true, dropped: "channel_not_linked" });
+      }
+    }
+    const isMention = type === "app_mention" || type === "message" && bot.userId && rawText.includes(`<@${bot.userId}`);
+    if (isMention) {
+      if (!await this.store.claimSeen(`mention:${channel}:${ts}`)) return duplicate();
     }
     let text = rawText;
-    if (type === "app_mention" && bot.userId) {
+    if (bot.userId) {
       text = text.replace(new RegExp(`<@${bot.userId}(?:\\|[^>]+)?>`, "g"), " ");
     }
     text = text.trim();
@@ -3113,10 +3064,10 @@ var SlackRelay = class {
       }
       const ttl = Number(this.env.PLACEHOLDER_TTL_MS) || PLACEHOLDER_TTL_MS;
       const nextFrame = frame;
-      const save = /* @__PURE__ */ __name((id) => {
+      const save = (id) => {
         const at = Date.now();
         return this.store.setProgress(linkId, owner, chat, id, nextFrame, at);
-      }, "save");
+      };
       if (existing?.message_id) {
         if (existing.last_text === frame) {
           if (now - existing.last_edit_at >= Math.min(6e4, ttl / 2)) await save(existing.message_id);
@@ -3369,15 +3320,12 @@ function presentedBearer(url, req) {
   if (header?.startsWith("Bearer ")) return header.slice("Bearer ".length).trim() || null;
   return url.searchParams.get("s");
 }
-__name(presentedBearer, "presentedBearer");
 function authorized(url, req, env) {
   return secretEquals(presentedBearer(url, req), env.BEARER_TOKEN);
 }
-__name(authorized, "authorized");
 function json2(data, status = 200) {
   return Response.json(data, { status });
 }
-__name(json2, "json");
 function agentError2(status, code, message, details, headers) {
   return Response.json(
     {
@@ -3392,11 +3340,9 @@ function agentError2(status, code, message, details, headers) {
     { status, headers }
   );
 }
-__name(agentError2, "agentError");
 function hex(buf) {
   return Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
 }
-__name(hex, "hex");
 async function verifySlackSignature(req, rawBody, secret) {
   if (!secret) return false;
   const ts = req.headers.get("x-slack-request-timestamp") ?? "";
@@ -3413,11 +3359,9 @@ async function verifySlackSignature(req, rawBody, secret) {
   const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(`v0:${ts}:${rawBody}`));
   return secretEquals(`v0=${hex(mac)}`, sig);
 }
-__name(verifySlackSignature, "verifySlackSignature");
 async function jsonBody(req) {
   return await req.json().catch(() => null);
 }
-__name(jsonBody, "jsonBody");
 var index_default = {
   async fetch(req, env, ctx) {
     try {
@@ -3604,4 +3548,3 @@ var index_default = {
 export {
   index_default as default
 };
-//# sourceMappingURL=index.js.map
