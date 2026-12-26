@@ -18628,6 +18628,401 @@ var require_src = __commonJS({
   }
 });
 
+// node_modules/token-types/node_modules/@borewit/text-codec/lib/index.js
+function utf8Decoder2() {
+  if (_utf8Decoder2 === void 0) {
+    try {
+      _utf8Decoder2 = typeof globalThis.TextDecoder === "undefined" ? null : new globalThis.TextDecoder("utf-8");
+    } catch {
+      _utf8Decoder2 = null;
+    }
+  }
+  return _utf8Decoder2 !== null && _utf8Decoder2 !== void 0 ? _utf8Decoder2 : void 0;
+}
+function utf8Encoder2() {
+  if (_utf8Encoder2 === void 0) {
+    try {
+      _utf8Encoder2 = typeof globalThis.TextEncoder === "undefined" ? null : new globalThis.TextEncoder();
+    } catch {
+      _utf8Encoder2 = null;
+    }
+  }
+  return _utf8Encoder2 !== null && _utf8Encoder2 !== void 0 ? _utf8Encoder2 : void 0;
+}
+function textDecode2(bytes, encoding = "utf-8") {
+  switch (encoding.toLowerCase()) {
+    case "utf-8":
+    case "utf8": {
+      const dec = utf8Decoder2();
+      return dec ? dec.decode(bytes) : decodeUTF82(bytes);
+    }
+    case "utf-16le":
+      return decodeUTF16LE2(bytes);
+    case "us-ascii":
+    case "ascii":
+      return decodeASCII2(bytes);
+    case "latin1":
+    case "iso-8859-1":
+      return decodeLatin12(bytes);
+    case "windows-1252":
+      return decodeWindows12522(bytes);
+    case "windows-874":
+    case "windows-1250":
+    case "windows-1251":
+    case "windows-1253":
+    case "windows-1254":
+    case "windows-1255":
+    case "windows-1256":
+    case "windows-1257":
+    case "windows-1258":
+      return decodeSingleByte(bytes, WINDOWS_CODE_PAGES[encoding.toLowerCase().slice(8)]);
+    default:
+      throw new RangeError(`Encoding '${encoding}' not supported`);
+  }
+}
+function textEncode2(input = "", encoding = "utf-8") {
+  switch (encoding.toLowerCase()) {
+    case "utf-8":
+    case "utf8": {
+      const enc = utf8Encoder2();
+      return enc ? enc.encode(input) : encodeUTF82(input);
+    }
+    case "utf-16le":
+      return encodeUTF16LE2(input);
+    case "us-ascii":
+    case "ascii":
+      return encodeASCII2(input);
+    case "latin1":
+    case "iso-8859-1":
+      return encodeLatin12(input);
+    case "windows-1252":
+      return encodeWindows12522(input);
+    default:
+      throw new RangeError(`Encoding '${encoding}' not supported`);
+  }
+}
+function flushChunk2(parts, chunk2) {
+  if (chunk2.length === 0) {
+    return;
+  }
+  parts.push(String.fromCharCode.apply(null, chunk2));
+  chunk2.length = 0;
+}
+function pushCodeUnit2(parts, chunk2, codeUnit) {
+  chunk2.push(codeUnit);
+  if (chunk2.length >= CHUNK2) {
+    flushChunk2(parts, chunk2);
+  }
+}
+function pushCodePoint2(parts, chunk2, cp) {
+  if (cp <= 65535) {
+    pushCodeUnit2(parts, chunk2, cp);
+    return;
+  }
+  cp -= 65536;
+  pushCodeUnit2(parts, chunk2, 55296 + (cp >> 10));
+  pushCodeUnit2(parts, chunk2, 56320 + (cp & 1023));
+}
+function decodeUTF82(bytes) {
+  const parts = [];
+  const chunk2 = [];
+  let i2 = 0;
+  if (bytes.length >= 3 && bytes[0] === 239 && bytes[1] === 187 && bytes[2] === 191) {
+    i2 = 3;
+  }
+  while (i2 < bytes.length) {
+    const b1 = bytes[i2];
+    if (b1 <= 127) {
+      pushCodeUnit2(parts, chunk2, b1);
+      i2++;
+      continue;
+    }
+    if (b1 < 194 || b1 > 244) {
+      pushCodeUnit2(parts, chunk2, REPLACEMENT2);
+      i2++;
+      continue;
+    }
+    const length = b1 <= 223 ? 2 : b1 <= 239 ? 3 : 4;
+    let cp = b1 & 127 >> length;
+    let lower = b1 === 224 ? 160 : b1 === 240 ? 144 : 128;
+    let upper = b1 === 237 ? 159 : b1 === 244 ? 143 : 191;
+    let consumed = 1;
+    i2++;
+    while (consumed < length && i2 < bytes.length) {
+      const next = bytes[i2];
+      if (next < lower || next > upper) {
+        break;
+      }
+      cp = cp << 6 | next & 63;
+      consumed++;
+      i2++;
+      lower = 128;
+      upper = 191;
+    }
+    pushCodePoint2(parts, chunk2, consumed === length ? cp : REPLACEMENT2);
+  }
+  flushChunk2(parts, chunk2);
+  return parts.join("");
+}
+function decodeUTF16LE2(bytes) {
+  const parts = [];
+  const chunk2 = [];
+  const len = bytes.length;
+  let i2 = 0;
+  if (len >= 2 && bytes[0] === 255 && bytes[1] === 254) {
+    i2 = 2;
+  }
+  while (i2 + 1 < len) {
+    const u1 = bytes[i2] | bytes[i2 + 1] << 8;
+    i2 += 2;
+    if (u1 >= 55296 && u1 <= 56319) {
+      if (i2 + 1 < len) {
+        const u2 = bytes[i2] | bytes[i2 + 1] << 8;
+        if (u2 >= 56320 && u2 <= 57343) {
+          pushCodeUnit2(parts, chunk2, u1);
+          pushCodeUnit2(parts, chunk2, u2);
+          i2 += 2;
+        } else {
+          pushCodeUnit2(parts, chunk2, REPLACEMENT2);
+        }
+      } else {
+        pushCodeUnit2(parts, chunk2, REPLACEMENT2);
+      }
+      continue;
+    }
+    if (u1 >= 56320 && u1 <= 57343) {
+      pushCodeUnit2(parts, chunk2, REPLACEMENT2);
+      continue;
+    }
+    pushCodeUnit2(parts, chunk2, u1);
+  }
+  if (i2 < len) {
+    pushCodeUnit2(parts, chunk2, REPLACEMENT2);
+  }
+  flushChunk2(parts, chunk2);
+  return parts.join("");
+}
+function decodeASCII2(bytes) {
+  const parts = [];
+  for (let i2 = 0; i2 < bytes.length; i2 += CHUNK2) {
+    const end = Math.min(bytes.length, i2 + CHUNK2);
+    const codes = new Array(end - i2);
+    for (let j = i2, k = 0; j < end; j++, k++) {
+      codes[k] = bytes[j] & 127;
+    }
+    parts.push(String.fromCharCode.apply(null, codes));
+  }
+  return parts.join("");
+}
+function decodeLatin12(bytes) {
+  const parts = [];
+  for (let i2 = 0; i2 < bytes.length; i2 += CHUNK2) {
+    const end = Math.min(bytes.length, i2 + CHUNK2);
+    const codes = new Array(end - i2);
+    for (let j = i2, k = 0; j < end; j++, k++) {
+      codes[k] = bytes[j];
+    }
+    parts.push(String.fromCharCode.apply(null, codes));
+  }
+  return parts.join("");
+}
+function decodeSingleByte(bytes, upperHalf) {
+  const parts = [];
+  for (let i2 = 0; i2 < bytes.length; i2 += CHUNK2) {
+    const end = Math.min(bytes.length, i2 + CHUNK2);
+    const codes = new Array(end - i2);
+    for (let j = i2, k = 0; j < end; j++, k++) {
+      const b = bytes[j];
+      codes[k] = b < 128 ? b : upperHalf.charCodeAt(b - 128);
+    }
+    parts.push(String.fromCharCode.apply(null, codes));
+  }
+  return parts.join("");
+}
+function decodeWindows12522(bytes) {
+  const parts = [];
+  let out = "";
+  for (let i2 = 0; i2 < bytes.length; i2++) {
+    const b = bytes[i2];
+    const extra = b >= 128 && b <= 159 ? WINDOWS_1252_EXTRA2[b] : void 0;
+    out += extra !== null && extra !== void 0 ? extra : String.fromCharCode(b);
+    if (out.length >= CHUNK2) {
+      parts.push(out);
+      out = "";
+    }
+  }
+  if (out) {
+    parts.push(out);
+  }
+  return parts.join("");
+}
+function encodeUTF82(str) {
+  const out = [];
+  for (let i2 = 0; i2 < str.length; i2++) {
+    let cp = str.charCodeAt(i2);
+    if (cp >= 55296 && cp <= 56319) {
+      if (i2 + 1 < str.length) {
+        const lo = str.charCodeAt(i2 + 1);
+        if (lo >= 56320 && lo <= 57343) {
+          cp = 65536 + (cp - 55296 << 10) + (lo - 56320);
+          i2++;
+        } else {
+          cp = REPLACEMENT2;
+        }
+      } else {
+        cp = REPLACEMENT2;
+      }
+    } else if (cp >= 56320 && cp <= 57343) {
+      cp = REPLACEMENT2;
+    }
+    if (cp < 128) {
+      out.push(cp);
+    } else if (cp < 2048) {
+      out.push(192 | cp >> 6, 128 | cp & 63);
+    } else if (cp < 65536) {
+      out.push(224 | cp >> 12, 128 | cp >> 6 & 63, 128 | cp & 63);
+    } else {
+      out.push(240 | cp >> 18, 128 | cp >> 12 & 63, 128 | cp >> 6 & 63, 128 | cp & 63);
+    }
+  }
+  return new Uint8Array(out);
+}
+function encodeUTF16LE2(str) {
+  const units = [];
+  for (let i2 = 0; i2 < str.length; i2++) {
+    const u2 = str.charCodeAt(i2);
+    if (u2 >= 55296 && u2 <= 56319) {
+      if (i2 + 1 < str.length) {
+        const lo = str.charCodeAt(i2 + 1);
+        if (lo >= 56320 && lo <= 57343) {
+          units.push(u2, lo);
+          i2++;
+        } else {
+          units.push(REPLACEMENT2);
+        }
+      } else {
+        units.push(REPLACEMENT2);
+      }
+      continue;
+    }
+    if (u2 >= 56320 && u2 <= 57343) {
+      units.push(REPLACEMENT2);
+      continue;
+    }
+    units.push(u2);
+  }
+  const out = new Uint8Array(units.length * 2);
+  for (let i2 = 0; i2 < units.length; i2++) {
+    const code = units[i2];
+    const o2 = i2 * 2;
+    out[o2] = code & 255;
+    out[o2 + 1] = code >>> 8;
+  }
+  return out;
+}
+function encodeASCII2(str) {
+  const out = new Uint8Array(str.length);
+  for (let i2 = 0; i2 < str.length; i2++) {
+    out[i2] = str.charCodeAt(i2) & 127;
+  }
+  return out;
+}
+function encodeLatin12(str) {
+  const out = new Uint8Array(str.length);
+  for (let i2 = 0; i2 < str.length; i2++) {
+    out[i2] = str.charCodeAt(i2) & 255;
+  }
+  return out;
+}
+function encodeWindows12522(str) {
+  const out = new Uint8Array(str.length);
+  for (let i2 = 0; i2 < str.length; i2++) {
+    const ch = str[i2];
+    const code = ch.charCodeAt(0);
+    if (WINDOWS_1252_REVERSE2[ch] !== void 0) {
+      out[i2] = WINDOWS_1252_REVERSE2[ch];
+      continue;
+    }
+    if (code >= 0 && code <= 127 || code >= 160 && code <= 255) {
+      out[i2] = code;
+      continue;
+    }
+    out[i2] = 63;
+  }
+  return out;
+}
+var WINDOWS_1252_EXTRA2, WINDOWS_1252_REVERSE2, WINDOWS_CODE_PAGES, _utf8Decoder2, _utf8Encoder2, CHUNK2, REPLACEMENT2;
+var init_lib2 = __esm({
+  "node_modules/token-types/node_modules/@borewit/text-codec/lib/index.js"() {
+    init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
+    init_performance2();
+    WINDOWS_1252_EXTRA2 = {
+      128: "\u20AC",
+      130: "\u201A",
+      131: "\u0192",
+      132: "\u201E",
+      133: "\u2026",
+      134: "\u2020",
+      135: "\u2021",
+      136: "\u02C6",
+      137: "\u2030",
+      138: "\u0160",
+      139: "\u2039",
+      140: "\u0152",
+      142: "\u017D",
+      145: "\u2018",
+      146: "\u2019",
+      147: "\u201C",
+      148: "\u201D",
+      149: "\u2022",
+      150: "\u2013",
+      151: "\u2014",
+      152: "\u02DC",
+      153: "\u2122",
+      154: "\u0161",
+      155: "\u203A",
+      156: "\u0153",
+      158: "\u017E",
+      159: "\u0178"
+    };
+    WINDOWS_1252_REVERSE2 = {};
+    for (const [code, char] of Object.entries(WINDOWS_1252_EXTRA2)) {
+      WINDOWS_1252_REVERSE2[char] = Number.parseInt(code, 10);
+    }
+    WINDOWS_CODE_PAGES = {
+      874: "\u20AC\x81\x82\x83\x84\u2026\x86\x87\x88\x89\x8A\x8B\x8C\x8D\x8E\x8F\x90\u2018\u2019\u201C\u201D\u2022\u2013\u2014\x98\x99\x9A\x9B\x9C\x9D\x9E\x9F\xA0\u0E01\u0E02\u0E03\u0E04\u0E05\u0E06\u0E07\u0E08\u0E09\u0E0A\u0E0B\u0E0C\u0E0D\u0E0E\u0E0F\u0E10\u0E11\u0E12\u0E13\u0E14\u0E15\u0E16\u0E17\u0E18\u0E19\u0E1A\u0E1B\u0E1C\u0E1D\u0E1E\u0E1F\u0E20\u0E21\u0E22\u0E23\u0E24\u0E25\u0E26\u0E27\u0E28\u0E29\u0E2A\u0E2B\u0E2C\u0E2D\u0E2E\u0E2F\u0E30\u0E31\u0E32\u0E33\u0E34\u0E35\u0E36\u0E37\u0E38\u0E39\u0E3A\uFFFD\uFFFD\uFFFD\uFFFD\u0E3F\u0E40\u0E41\u0E42\u0E43\u0E44\u0E45\u0E46\u0E47\u0E48\u0E49\u0E4A\u0E4B\u0E4C\u0E4D\u0E4E\u0E4F\u0E50\u0E51\u0E52\u0E53\u0E54\u0E55\u0E56\u0E57\u0E58\u0E59\u0E5A\u0E5B\uFFFD\uFFFD\uFFFD\uFFFD",
+      1250: "\u20AC\x81\u201A\x83\u201E\u2026\u2020\u2021\x88\u2030\u0160\u2039\u015A\u0164\u017D\u0179\x90\u2018\u2019\u201C\u201D\u2022\u2013\u2014\x98\u2122\u0161\u203A\u015B\u0165\u017E\u017A\xA0\u02C7\u02D8\u0141\xA4\u0104\xA6\xA7\xA8\xA9\u015E\xAB\xAC\xAD\xAE\u017B\xB0\xB1\u02DB\u0142\xB4\xB5\xB6\xB7\xB8\u0105\u015F\xBB\u013D\u02DD\u013E\u017C\u0154\xC1\xC2\u0102\xC4\u0139\u0106\xC7\u010C\xC9\u0118\xCB\u011A\xCD\xCE\u010E\u0110\u0143\u0147\xD3\xD4\u0150\xD6\xD7\u0158\u016E\xDA\u0170\xDC\xDD\u0162\xDF\u0155\xE1\xE2\u0103\xE4\u013A\u0107\xE7\u010D\xE9\u0119\xEB\u011B\xED\xEE\u010F\u0111\u0144\u0148\xF3\xF4\u0151\xF6\xF7\u0159\u016F\xFA\u0171\xFC\xFD\u0163\u02D9",
+      1251: "\u0402\u0403\u201A\u0453\u201E\u2026\u2020\u2021\u20AC\u2030\u0409\u2039\u040A\u040C\u040B\u040F\u0452\u2018\u2019\u201C\u201D\u2022\u2013\u2014\x98\u2122\u0459\u203A\u045A\u045C\u045B\u045F\xA0\u040E\u045E\u0408\xA4\u0490\xA6\xA7\u0401\xA9\u0404\xAB\xAC\xAD\xAE\u0407\xB0\xB1\u0406\u0456\u0491\xB5\xB6\xB7\u0451\u2116\u0454\xBB\u0458\u0405\u0455\u0457\u0410\u0411\u0412\u0413\u0414\u0415\u0416\u0417\u0418\u0419\u041A\u041B\u041C\u041D\u041E\u041F\u0420\u0421\u0422\u0423\u0424\u0425\u0426\u0427\u0428\u0429\u042A\u042B\u042C\u042D\u042E\u042F\u0430\u0431\u0432\u0433\u0434\u0435\u0436\u0437\u0438\u0439\u043A\u043B\u043C\u043D\u043E\u043F\u0440\u0441\u0442\u0443\u0444\u0445\u0446\u0447\u0448\u0449\u044A\u044B\u044C\u044D\u044E\u044F",
+      1253: "\u20AC\x81\u201A\u0192\u201E\u2026\u2020\u2021\x88\u2030\x8A\u2039\x8C\x8D\x8E\x8F\x90\u2018\u2019\u201C\u201D\u2022\u2013\u2014\x98\u2122\x9A\u203A\x9C\x9D\x9E\x9F\xA0\u0385\u0386\xA3\xA4\xA5\xA6\xA7\xA8\xA9\uFFFD\xAB\xAC\xAD\xAE\u2015\xB0\xB1\xB2\xB3\u0384\xB5\xB6\xB7\u0388\u0389\u038A\xBB\u038C\xBD\u038E\u038F\u0390\u0391\u0392\u0393\u0394\u0395\u0396\u0397\u0398\u0399\u039A\u039B\u039C\u039D\u039E\u039F\u03A0\u03A1\uFFFD\u03A3\u03A4\u03A5\u03A6\u03A7\u03A8\u03A9\u03AA\u03AB\u03AC\u03AD\u03AE\u03AF\u03B0\u03B1\u03B2\u03B3\u03B4\u03B5\u03B6\u03B7\u03B8\u03B9\u03BA\u03BB\u03BC\u03BD\u03BE\u03BF\u03C0\u03C1\u03C2\u03C3\u03C4\u03C5\u03C6\u03C7\u03C8\u03C9\u03CA\u03CB\u03CC\u03CD\u03CE\uFFFD",
+      1254: "\u20AC\x81\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0160\u2039\u0152\x8D\x8E\x8F\x90\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\u0161\u203A\u0153\x9D\x9E\u0178\xA0\xA1\xA2\xA3\xA4\xA5\xA6\xA7\xA8\xA9\xAA\xAB\xAC\xAD\xAE\xAF\xB0\xB1\xB2\xB3\xB4\xB5\xB6\xB7\xB8\xB9\xBA\xBB\xBC\xBD\xBE\xBF\xC0\xC1\xC2\xC3\xC4\xC5\xC6\xC7\xC8\xC9\xCA\xCB\xCC\xCD\xCE\xCF\u011E\xD1\xD2\xD3\xD4\xD5\xD6\xD7\xD8\xD9\xDA\xDB\xDC\u0130\u015E\xDF\xE0\xE1\xE2\xE3\xE4\xE5\xE6\xE7\xE8\xE9\xEA\xEB\xEC\xED\xEE\xEF\u011F\xF1\xF2\xF3\xF4\xF5\xF6\xF7\xF8\xF9\xFA\xFB\xFC\u0131\u015F\xFF",
+      1255: "\u20AC\x81\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\x8A\u2039\x8C\x8D\x8E\x8F\x90\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\x9A\u203A\x9C\x9D\x9E\x9F\xA0\xA1\xA2\xA3\u20AA\xA5\xA6\xA7\xA8\xA9\xD7\xAB\xAC\xAD\xAE\xAF\xB0\xB1\xB2\xB3\xB4\xB5\xB6\xB7\xB8\xB9\xF7\xBB\xBC\xBD\xBE\xBF\u05B0\u05B1\u05B2\u05B3\u05B4\u05B5\u05B6\u05B7\u05B8\u05B9\u05BA\u05BB\u05BC\u05BD\u05BE\u05BF\u05C0\u05C1\u05C2\u05C3\u05F0\u05F1\u05F2\u05F3\u05F4\uFFFD\uFFFD\uFFFD\uFFFD\uFFFD\uFFFD\uFFFD\u05D0\u05D1\u05D2\u05D3\u05D4\u05D5\u05D6\u05D7\u05D8\u05D9\u05DA\u05DB\u05DC\u05DD\u05DE\u05DF\u05E0\u05E1\u05E2\u05E3\u05E4\u05E5\u05E6\u05E7\u05E8\u05E9\u05EA\uFFFD\uFFFD\u200E\u200F\uFFFD",
+      1256: "\u20AC\u067E\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\u0679\u2039\u0152\u0686\u0698\u0688\u06AF\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u06A9\u2122\u0691\u203A\u0153\u200C\u200D\u06BA\xA0\u060C\xA2\xA3\xA4\xA5\xA6\xA7\xA8\xA9\u06BE\xAB\xAC\xAD\xAE\xAF\xB0\xB1\xB2\xB3\xB4\xB5\xB6\xB7\xB8\xB9\u061B\xBB\xBC\xBD\xBE\u061F\u06C1\u0621\u0622\u0623\u0624\u0625\u0626\u0627\u0628\u0629\u062A\u062B\u062C\u062D\u062E\u062F\u0630\u0631\u0632\u0633\u0634\u0635\u0636\xD7\u0637\u0638\u0639\u063A\u0640\u0641\u0642\u0643\xE0\u0644\xE2\u0645\u0646\u0647\u0648\xE7\xE8\xE9\xEA\xEB\u0649\u064A\xEE\xEF\u064B\u064C\u064D\u064E\xF4\u064F\u0650\xF7\u0651\xF9\u0652\xFB\xFC\u200E\u200F\u06D2",
+      1257: "\u20AC\x81\u201A\x83\u201E\u2026\u2020\u2021\x88\u2030\x8A\u2039\x8C\xA8\u02C7\xB8\x90\u2018\u2019\u201C\u201D\u2022\u2013\u2014\x98\u2122\x9A\u203A\x9C\xAF\u02DB\x9F\xA0\uFFFD\xA2\xA3\xA4\uFFFD\xA6\xA7\xD8\xA9\u0156\xAB\xAC\xAD\xAE\xC6\xB0\xB1\xB2\xB3\xB4\xB5\xB6\xB7\xF8\xB9\u0157\xBB\xBC\xBD\xBE\xE6\u0104\u012E\u0100\u0106\xC4\xC5\u0118\u0112\u010C\xC9\u0179\u0116\u0122\u0136\u012A\u013B\u0160\u0143\u0145\xD3\u014C\xD5\xD6\xD7\u0172\u0141\u015A\u016A\xDC\u017B\u017D\xDF\u0105\u012F\u0101\u0107\xE4\xE5\u0119\u0113\u010D\xE9\u017A\u0117\u0123\u0137\u012B\u013C\u0161\u0144\u0146\xF3\u014D\xF5\xF6\xF7\u0173\u0142\u015B\u016B\xFC\u017C\u017E\u02D9",
+      1258: "\u20AC\x81\u201A\u0192\u201E\u2026\u2020\u2021\u02C6\u2030\x8A\u2039\u0152\x8D\x8E\x8F\x90\u2018\u2019\u201C\u201D\u2022\u2013\u2014\u02DC\u2122\x9A\u203A\u0153\x9D\x9E\u0178\xA0\xA1\xA2\xA3\xA4\xA5\xA6\xA7\xA8\xA9\xAA\xAB\xAC\xAD\xAE\xAF\xB0\xB1\xB2\xB3\xB4\xB5\xB6\xB7\xB8\xB9\xBA\xBB\xBC\xBD\xBE\xBF\xC0\xC1\xC2\u0102\xC4\xC5\xC6\xC7\xC8\xC9\xCA\xCB\u0300\xCD\xCE\xCF\u0110\xD1\u0309\xD3\xD4\u01A0\xD6\xD7\xD8\xD9\xDA\xDB\xDC\u01AF\u0303\xDF\xE0\xE1\xE2\u0103\xE4\xE5\xE6\xE7\xE8\xE9\xEA\xEB\u0301\xED\xEE\xEF\u0111\xF1\u0323\xF3\xF4\u01A1\xF6\xF7\xF8\xF9\xFA\xFB\xFC\u01B0\u20AB\xFF"
+    };
+    __name(utf8Decoder2, "utf8Decoder");
+    __name(utf8Encoder2, "utf8Encoder");
+    CHUNK2 = 32 * 1024;
+    REPLACEMENT2 = 65533;
+    __name(textDecode2, "textDecode");
+    __name(textEncode2, "textEncode");
+    __name(flushChunk2, "flushChunk");
+    __name(pushCodeUnit2, "pushCodeUnit");
+    __name(pushCodePoint2, "pushCodePoint");
+    __name(decodeUTF82, "decodeUTF8");
+    __name(decodeUTF16LE2, "decodeUTF16LE");
+    __name(decodeASCII2, "decodeASCII");
+    __name(decodeLatin12, "decodeLatin1");
+    __name(decodeSingleByte, "decodeSingleByte");
+    __name(decodeWindows12522, "decodeWindows1252");
+    __name(encodeUTF82, "encodeUTF8");
+    __name(encodeUTF16LE2, "encodeUTF16LE");
+    __name(encodeASCII2, "encodeASCII");
+    __name(encodeLatin12, "encodeLatin1");
+    __name(encodeWindows12522, "encodeWindows1252");
+  }
+});
+
 // node_modules/ieee754/index.js
 var require_ieee754 = __commonJS({
   "node_modules/ieee754/index.js"(exports) {
@@ -18875,11 +19270,11 @@ function writeFloat16(array, offset, value, isLE) {
   return offset + 2;
 }
 var ieee754, f64View, UINT8, UINT16_LE, UINT16_BE, UINT24_LE, UINT24_BE, UINT32_LE, UINT32_BE, INT8, INT16_BE, INT16_LE, INT24_LE, INT24_BE, INT32_BE, INT32_LE, UINT64_LE, INT64_LE, UINT64_BE, INT64_BE, Float16_BE, Float16_LE, Float32_BE, Float32_LE, Float64_BE, Float64_LE, Float80_BE, Float80_LE, IgnoreType, Uint8ArrayType, StringType, AnsiStringType;
-var init_lib2 = __esm({
+var init_lib3 = __esm({
   "node_modules/token-types/dist/lib/index.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib();
+    init_lib2();
     ieee754 = __toESM(require_ieee754(), 1);
     __name(dv, "dv");
     f64View = new DataView(new ArrayBuffer(8));
@@ -19200,10 +19595,10 @@ var init_lib2 = __esm({
       }
       get(data, offset = 0) {
         const bytes = data.subarray(offset, offset + this.len);
-        return textDecode(bytes, this.encoding);
+        return textDecode2(bytes, this.encoding);
       }
       put(array, offset, value) {
-        const bytes = textEncode(value, this.encoding);
+        const bytes = textEncode2(value, this.encoding);
         if (bytes.length !== this.len) {
           throw new RangeError(`Expected an encoded value of ${this.len} byte(s), got ${bytes.length}`);
         }
@@ -19504,7 +19899,7 @@ var init_Util = __esm({
   "node_modules/music-metadata/lib/common/Util.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_uint8array_extras();
     init_ParseError();
     __name(getBit, "getBit");
@@ -19572,7 +19967,7 @@ var init_APEv2Token = __esm({
   "node_modules/music-metadata/lib/apev2/APEv2Token.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_FourCC();
     DataType = {
       text_utf8: 0,
@@ -19682,7 +20077,7 @@ var init_APEv2Parser = __esm({
     init_lib();
     import_debug = __toESM(require_src(), 1);
     init_core();
-    init_lib2();
+    init_lib3();
     init_BasicParser();
     init_Util();
     init_ParseError();
@@ -19908,7 +20303,7 @@ var init_ID3v1Parser = __esm({
     init_performance2();
     init_lib();
     import_debug2 = __toESM(require_src(), 1);
-    init_lib2();
+    init_lib3();
     init_APEv2Parser();
     init_BasicParser();
     init_Util();
@@ -20384,7 +20779,7 @@ var init_ZipToken = __esm({
   "node_modules/@tokenizer/inflate/lib/ZipToken.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     Signature = {
       LocalFileHeader: 67324752,
       DataDescriptor: 134695760,
@@ -20495,7 +20890,7 @@ var init_ZipHandler = __esm({
   "node_modules/@tokenizer/inflate/lib/ZipHandler.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     import_debug3 = __toESM(require_src(), 1);
     init_ZipToken();
     __name(signatureToArray, "signatureToArray");
@@ -20712,7 +21107,7 @@ var init_GzipHandler = __esm({
 });
 
 // node_modules/@tokenizer/inflate/lib/index.js
-var init_lib3 = __esm({
+var init_lib4 = __esm({
   "node_modules/@tokenizer/inflate/lib/index.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
@@ -20760,7 +21155,7 @@ var init_util = __esm({
   "node_modules/file-type/util.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     __name(stringToBytes, "stringToBytes");
     __name(tarHeaderChecksumMatches, "tarHeaderChecksumMatches");
     uint32SyncSafeToken = {
@@ -21663,9 +22058,9 @@ var init_core2 = __esm({
   "node_modules/file-type/core.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
-    init_core();
     init_lib3();
+    init_core();
+    init_lib4();
     init_uint8array_extras();
     init_util();
     init_supported();
@@ -23437,7 +23832,7 @@ var init_ID3v2ChapterToken = __esm({
   "node_modules/music-metadata/lib/id3v2/ID3v2ChapterToken.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     ChapterInfo = {
       len: 16,
       get: /* @__PURE__ */ __name((buf, off2) => {
@@ -23460,7 +23855,7 @@ var init_ID3v2Token = __esm({
   "node_modules/music-metadata/lib/id3v2/ID3v2Token.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_Util();
     AttachedPictureType = {
       0: "Other",
@@ -23646,7 +24041,7 @@ var init_FrameParser = __esm({
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
     import_debug4 = __toESM(require_src(), 1);
-    init_lib2();
+    init_lib3();
     init_Util();
     init_Util();
     init_ID3v1Parser();
@@ -24169,7 +24564,7 @@ var init_FrameHeader = __esm({
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
     init_lib();
-    init_lib2();
+    init_lib3();
     init_Util();
     init_FrameParser();
     init_ID3v2Token();
@@ -24191,7 +24586,7 @@ var init_ID3v2Parser = __esm({
   "node_modules/music-metadata/lib/id3v2/ID3v2Parser.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_FrameHeader();
     init_FrameParser();
     init_ID3v2Token();
@@ -24380,7 +24775,7 @@ var init_iff = __esm({
   "node_modules/music-metadata/lib/iff/index.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_FourCC();
     Header2 = {
       len: 8,
@@ -24402,7 +24797,7 @@ var init_AiffToken = __esm({
   "node_modules/music-metadata/lib/aiff/AiffToken.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_FourCC();
     init_ParseError();
     compressionTypes = {
@@ -24478,7 +24873,7 @@ var init_AiffParser = __esm({
     init_performance2();
     import_debug5 = __toESM(require_src(), 1);
     init_core();
-    init_lib2();
+    init_lib3();
     init_BasicParser();
     init_FourCC();
     init_ID3v2Parser();
@@ -24887,7 +25282,7 @@ var init_AsfUtil = __esm({
   "node_modules/music-metadata/lib/asf/AsfUtil.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_Util();
     __name(getParserForAttr, "getParserForAttr");
     __name(parseUnicodeAttr, "parseUnicodeAttr");
@@ -24944,7 +25339,7 @@ var init_AsfObject = __esm({
   "node_modules/music-metadata/lib/asf/AsfObject.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_Util();
     init_ID3v2Token();
     init_ParseError();
@@ -25939,7 +26334,7 @@ var init_ID3v24TagMapper = __esm({
   "node_modules/music-metadata/lib/id3v2/ID3v24TagMapper.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_CaseInsensitiveTagMap();
     init_GenericTagMapper();
     init_Util();
@@ -27026,7 +27421,7 @@ var init_DsdiffToken = __esm({
   "node_modules/music-metadata/lib/dsdiff/DsdiffToken.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_FourCC();
     ChunkHeader64 = {
       len: 12,
@@ -27055,7 +27450,7 @@ var init_DsdiffParser = __esm({
     init_performance2();
     import_debug8 = __toESM(require_src(), 1);
     init_core();
-    init_lib2();
+    init_lib3();
     init_BasicParser();
     init_FourCC();
     init_ID3v2Parser();
@@ -27296,7 +27691,7 @@ var init_DsfChunk = __esm({
   "node_modules/music-metadata/lib/dsf/DsfChunk.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_FourCC();
     ChunkHeader = {
       len: 12,
@@ -27448,7 +27843,7 @@ var init_Vorbis = __esm({
   "node_modules/music-metadata/lib/ogg/vorbis/Vorbis.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_ID3v2Token();
     VorbisPictureToken = class _VorbisPictureToken {
       static {
@@ -27530,7 +27925,7 @@ var init_VorbisDecoder = __esm({
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
     init_lib();
-    init_lib2();
+    init_lib3();
     VorbisDecoder = class {
       static {
         __name(this, "VorbisDecoder");
@@ -27571,7 +27966,7 @@ var init_VorbisStream = __esm({
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
     import_debug11 = __toESM(require_src(), 1);
-    init_lib2();
+    init_lib3();
     init_ParseError();
     init_Vorbis();
     init_VorbisDecoder();
@@ -27713,7 +28108,7 @@ var init_FlacToken = __esm({
   "node_modules/music-metadata/lib/flac/FlacToken.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_Util();
     BlockType = {
       STREAMINFO: 0,
@@ -27789,7 +28184,7 @@ var init_FlacParser = __esm({
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
     import_debug12 = __toESM(require_src(), 1);
-    init_lib2();
+    init_lib3();
     init_FourCC();
     init_AbstractID3Parser();
     init_Vorbis();
@@ -27995,8 +28390,8 @@ var init_EbmlIterator = __esm({
     init_performance2();
     import_debug13 = __toESM(require_src(), 1);
     init_core();
-    init_lib2();
-    init_lib2();
+    init_lib3();
+    init_lib3();
     init_ParseError();
     init_types2();
     debug13 = (0, import_debug13.default)("music-metadata:parser:ebml");
@@ -28687,7 +29082,7 @@ var init_AtomToken = __esm({
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
     import_debug15 = __toESM(require_src(), 1);
-    init_lib2();
+    init_lib3();
     init_FourCC();
     init_Util();
     init_ParseError();
@@ -29388,7 +29783,7 @@ var init_MP4Parser = __esm({
     init_performance2();
     init_lib();
     import_debug17 = __toESM(require_src(), 1);
-    init_lib2();
+    init_lib3();
     init_uint8array_extras();
     init_BasicParser();
     init_ID3v1Parser();
@@ -30075,7 +30470,7 @@ var init_ExtendedLameHeader = __esm({
   "node_modules/music-metadata/lib/mpeg/ExtendedLameHeader.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_Util();
     init_ReplayGainDataFormat();
     ExtendedLameHeader = {
@@ -30137,7 +30532,7 @@ var init_XingTag = __esm({
   "node_modules/music-metadata/lib/mpeg/XingTag.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_Util();
     init_ExtendedLameHeader();
     InfoTagHeaderTag = new StringType(4, "ascii");
@@ -30173,7 +30568,7 @@ var init_MpegParser = __esm({
     init_performance2();
     import_debug18 = __toESM(require_src(), 1);
     init_core();
-    init_lib2();
+    init_lib3();
     init_Util();
     init_AbstractID3Parser();
     init_ParseError();
@@ -30750,7 +31145,7 @@ var init_BitReader = __esm({
   "node_modules/music-metadata/lib/musepack/sv7/BitReader.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     BitReader = class {
       static {
         __name(this, "BitReader");
@@ -30809,7 +31204,7 @@ var init_StreamVersion7 = __esm({
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
     init_lib();
-    init_lib2();
+    init_lib3();
     init_Util();
     Header4 = {
       len: 6 * 4,
@@ -30913,7 +31308,7 @@ var init_StreamVersion8 = __esm({
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
     import_debug20 = __toESM(require_src(), 1);
-    init_lib2();
+    init_lib3();
     init_Util();
     debug20 = (0, import_debug20.default)("music-metadata:parser:musepack:sv8");
     PacketKey = new StringType(2, "latin1");
@@ -31074,7 +31469,7 @@ var init_MusepackParser = __esm({
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
     import_debug22 = __toESM(require_src(), 1);
-    init_lib2();
+    init_lib3();
     init_AbstractID3Parser();
     init_MusepackConentError();
     init_MpcSv7Parser();
@@ -31213,8 +31608,8 @@ var init_OggToken = __esm({
   "node_modules/music-metadata/lib/ogg/OggToken.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
-    init_lib2();
+    init_lib3();
+    init_lib3();
     init_Util();
     PageHeader = {
       len: 27,
@@ -31266,7 +31661,7 @@ var init_Opus = __esm({
   "node_modules/music-metadata/lib/ogg/opus/Opus.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_ParseError();
     OpusContentError = class extends makeUnexpectedFileContentError("Opus") {
       static {
@@ -31304,7 +31699,7 @@ var init_OpusStream = __esm({
   "node_modules/music-metadata/lib/ogg/opus/OpusStream.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_VorbisStream();
     init_Opus();
     init_Opus();
@@ -31366,7 +31761,7 @@ var init_Speex = __esm({
   "node_modules/music-metadata/lib/ogg/speex/Speex.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_Util();
     Header5 = {
       len: 80,
@@ -31450,7 +31845,7 @@ var init_Theora = __esm({
   "node_modules/music-metadata/lib/ogg/theora/Theora.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     IdentificationHeader2 = {
       len: 42,
       get: /* @__PURE__ */ __name((buf, off2) => {
@@ -31529,7 +31924,7 @@ var init_OggParser = __esm({
     init_performance2();
     import_debug26 = __toESM(require_src(), 1);
     init_core();
-    init_lib2();
+    init_lib3();
     init_BasicParser();
     init_ParseError();
     init_FlacStream();
@@ -31686,7 +32081,7 @@ var init_RiffChunk = __esm({
   "node_modules/music-metadata/lib/riff/RiffChunk.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     Header6 = {
       len: 8,
       get: /* @__PURE__ */ __name((buf, off2) => {
@@ -31721,7 +32116,7 @@ var init_BwfChunk = __esm({
   "node_modules/music-metadata/lib/wav/BwfChunk.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_Util();
     BroadcastAudioExtensionChunk = {
       len: 420,
@@ -31752,7 +32147,7 @@ var init_WaveChunk = __esm({
   "node_modules/music-metadata/lib/wav/WaveChunk.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_ParseError();
     WaveContentError = class extends makeUnexpectedFileContentError("Wave") {
       static {
@@ -31853,7 +32248,7 @@ var init_WaveParser = __esm({
     init_performance2();
     import_debug27 = __toESM(require_src(), 1);
     init_core();
-    init_lib2();
+    init_lib3();
     init_BasicParser();
     init_FourCC();
     init_ID3v2Parser();
@@ -32088,7 +32483,7 @@ var init_WavPackToken = __esm({
   "node_modules/music-metadata/lib/wavpack/WavPackToken.js"() {
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
-    init_lib2();
+    init_lib3();
     init_FourCC();
     SampleRates = [
       6e3,
@@ -32181,7 +32576,7 @@ var init_WavPackParser = __esm({
     init_virtual_unenv_global_polyfill_cloudflare_unenv_preset_node_process();
     init_performance2();
     import_debug28 = __toESM(require_src(), 1);
-    init_lib2();
+    init_lib3();
     init_uint8array_extras();
     init_APEv2Parser();
     init_BasicParser();
@@ -123974,7 +124369,7 @@ var m = class e3 {
   }
   [Symbol.toStringTag] = `LRUCache`;
   find(e4, t2 = {}) {
-    for (let n2 of this.#L()) {
+    for (let n2 of this.#L({ allowStale: t2.allowStale })) {
       let r2 = this.#p[n2], i2 = this.#G(r2) ? r2.__staleWhileFetching : r2;
       if (i2 !== void 0 && e4(i2, this.#f[n2], this)) return this.#Y(this.#f[n2], t2);
     }
@@ -145535,7 +145930,7 @@ function waFeedMessage(row, from) {
 }
 __name(waFeedMessage, "waFeedMessage");
 var REPLY_TEXT = "DO reply - self-chat delivery test";
-var welcomeMessage = /* @__PURE__ */ __name((workspaceName) => `OpenCode is linked${workspaceName ? ` to ${workspaceName}` : ""}. Message me here to ask about your code, debug errors, or make changes.`, "welcomeMessage");
+var welcomeMessage = /* @__PURE__ */ __name((workspaceName) => `This chat is now linked${workspaceName ? ` to ${workspaceName}` : ""}. Message me here to ask about your code, debug errors, or make changes.`, "welcomeMessage");
 var BIND_NOTICE_GRACE_MS = 12e4;
 var BIND_CURSOR_GRACE_MS = 3e5;
 var WhatsSession = class _WhatsSession extends DurableObject {
