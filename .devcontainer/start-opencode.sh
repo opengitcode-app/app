@@ -8,8 +8,10 @@ PASSWORD="${!SECRET_NAME:-${OPENCODE_SERVER_PASSWORD:-}}"
 export PATH="$HOME/.opencode/bin:$HOME/.local/bin:$PATH"
 export XDG_DATA_HOME=/workspaces/.opencode-persistent
 
-# CORS via CLI flag: server.cors config is not applied (<=2.4.5).
-CORS_ORIGIN="https://opengitcode-app.github.io"
+CORS_ORIGINS=("https://opengitcode-app.github.io")
+if [ -n "${CODESPACE_NAME:-}" ]; then
+  CORS_ORIGINS+=("https://${CODESPACE_NAME}-5173.app.github.dev")
+fi
 
 if [ -z "$PASSWORD" ]; then
   echo "ERROR: secret $SECRET_NAME is empty"
@@ -31,7 +33,7 @@ WA_CLIENT_STATE="$XDG_DATA_HOME/wa-client-state"
 WA_FUNCTIONS_URL="${WA_FUNCTIONS_URL:-https://jflpqcngrardxkffpwgm.supabase.co/functions/v1}"
 WA_CLIENT_SHA="f70b16d41055fece5f90b0ff8713f7a59aa1a598"
 WA_CLIENT_RAW="https://raw.githubusercontent.com/DanManN/opencode-whatsapp/${WA_CLIENT_SHA}"
-WA_CLIENT_REV="${WA_CLIENT_SHA}+multirelay.11"
+WA_CLIENT_REV="${WA_CLIENT_SHA}+multirelay.13"
 WA_WATCH_INTERVAL="${WA_WATCH_INTERVAL:-60}"
 KEEPALIVE_PLUGIN_RAW="https://raw.githubusercontent.com/opengitcode-app/opencode-github-codespace-keepalive/main/plugins/keepalive.js"
 KEEPALIVE_PLUGIN="$HOME/.config/opencode/plugins/keepalive.js"
@@ -89,6 +91,7 @@ out = [
         "token": row.get("token"),
         "provider": row.get("provider"),
         "linkId": row.get("linkId"),
+        "sessionId": row.get("sessionId"),
     }
     for row in rows or []
     if (row.get("relayUrl") or row.get("baseUrl")) and row.get("token")
@@ -293,8 +296,13 @@ start_serve() {
 
   # exec: the pane process becomes opencode itself, so nothing is left behind
   # by a wrapper shell and the `^opencode serve` cleanup can match it.
+  local cors_flags=""
+  for origin in "${CORS_ORIGINS[@]}"; do
+    cors_flags="$cors_flags --cors $origin"
+  done
+
   tmux new-session -d -s opencode-server \
-    "${prefix}exec opencode serve --hostname 0.0.0.0 --port $PORT --cors $CORS_ORIGIN >> /tmp/opencode-serve.log 2>&1"
+    "${prefix}exec opencode serve --hostname 0.0.0.0 --port $PORT$cors_flags >> /tmp/opencode-serve.log 2>&1"
 
   local i
   # A cold first start can take longer than 30 s; the watcher retries anyway.

@@ -1,5 +1,4 @@
 diff --git a/src/index.ts b/src/index.ts
-index faac4a7..e91ca19 100644
 --- a/src/index.ts
 +++ b/src/index.ts
 @@ -56,6 +56,8 @@ type Level = "debug" | "info" | "warn" | "error"
@@ -7,7 +6,7 @@ index faac4a7..e91ca19 100644
    apiKey?: string
    baseUrl?: string
 +  /** One poller per entry; the boot script sets this from WHATSAPP_AGENT_RELAYS. */
-+  relays?: Array<{ baseUrl?: string; token?: string }>
++  relays?: Array<{ baseUrl?: string; token?: string; linkId?: string; sessionId?: string }>
    stateDir?: string
    forward?: "whatsapp" | "all"
    sendIntervalMs?: number // 12 sends/min and 12 statuses/min per agent
@@ -99,23 +98,25 @@ index faac4a7..e91ca19 100644
    cwd?: string // V2: where /new and first messages create sessions (set with /cd)
    models: Record<string, ModelRef> // session id -> model picked with /model (bounded)
  }
-
+ 
 +type PromptFile = { uri: string; name: string }
 +type WaMedia = { id?: string; mime?: string; name?: string | null; voice?: boolean }
 +
  type WaMessage = {
    from: string
    id: string
-@@ -154,6 +208,8 @@ type WaMessage = {
+@@ -154,6 +208,10 @@ type WaMessage = {
    text?: { body?: string }
    reaction?: { message_id?: string; emoji?: string }
    context?: { id?: string; from?: string }
 +  media?: WaMedia
 +  attachments?: WaMedia[]
++  /** Shared-feed tag; linkId is authoritative for routing. */
++  linkId?: string
  }
-
+ 
  // ---------------------------------------------------------------- helpers
-@@ -169,6 +225,12 @@ function clip(text: string, max: number) {
+@@ -169,6 +227,12 @@ function clip(text: string, max: number) {
    return text.length <= max ? text : text.slice(0, max - 1) + "…"
  }
  
@@ -128,7 +129,7 @@ index faac4a7..e91ca19 100644
  // Text inside ``` blocks can't contain ``` or the block breaks.
  const fence = (text: string, max: number) => "```" + clip(text.replaceAll("```", "'''"), max) + "```"
  
-@@ -339,18 +401,67 @@ function alive(pid: number) {
+@@ -339,18 +403,67 @@ function alive(pid: number) {
    }
  }
  
@@ -201,7 +202,7 @@ index faac4a7..e91ca19 100644
      }
    }
    return false
-@@ -367,7 +478,14 @@ function hostV1(client: any): Host {
+@@ -367,7 +480,14 @@ function hostV1(client: any): Host {
    return {
      multiProject: false,
      log(level, message, extra) {
@@ -217,7 +218,7 @@ index faac4a7..e91ca19 100644
        void client.app?.log?.({ body: { service: "whatsapp-agent", level, message, extra } })?.catch?.(() => {})
      },
      async getSession(id) {
-@@ -387,6 +505,31 @@ function hostV1(client: any): Host {
+@@ -387,6 +507,31 @@ function hostV1(client: any): Host {
        const res = await client.session.promptAsync({ path: { id: sessionID }, body })
        return res?.error ? clip(JSON.stringify(res.error), 300) : undefined
      },
@@ -249,7 +250,7 @@ index faac4a7..e91ca19 100644
      async listModels() {
        const providers: any[] = (await client.config.providers())?.data?.providers ?? []
        return providers.flatMap((p) =>
-@@ -443,12 +586,12 @@ function hostV1(client: any): Host {
+@@ -443,12 +588,12 @@ function hostV1(client: any): Host {
   */
  class V2Registry {
    readonly contexts = new Map<string, ContextV2>()
@@ -264,7 +265,7 @@ index faac4a7..e91ca19 100644
    }
  
    /** Called on dispose (also when idle projects are unloaded). The bridge stops with the last project. */
-@@ -460,9 +603,9 @@ class V2Registry {
+@@ -460,9 +605,9 @@ class V2Registry {
        this.listener = undefined
      }
      if (!this.contexts.size) {
@@ -277,7 +278,7 @@ index faac4a7..e91ca19 100644
    }
  
    any(): any {
-@@ -477,7 +620,7 @@ class V2Registry {
+@@ -477,7 +622,7 @@ class V2Registry {
  
    /** One subscription is enough: the event bus is server-wide. */
    listen() {
@@ -286,7 +287,7 @@ index faac4a7..e91ca19 100644
      if (!bridge || !this.contexts.size) return
      const ctx = this.any() as ContextV2
      this.listener?.controller.abort()
-@@ -485,18 +628,34 @@ class V2Registry {
+@@ -485,18 +630,34 @@ class V2Registry {
      this.listener = { directory: ctx.location.directory, controller }
      const types = bridge.opts.questionGuard ? V2_EVENTS : [...V2_EVENTS, ...V2_FORM_EVENTS]
      void (async () => {
@@ -331,7 +332,7 @@ index faac4a7..e91ca19 100644
        }
      })()
    }
-@@ -517,12 +676,26 @@ class V2Registry {
+@@ -517,12 +678,26 @@ class V2Registry {
          })
        case "permission.replied":
          return bridge.onPermissionReplied(d.requestID)
@@ -361,7 +362,7 @@ index faac4a7..e91ca19 100644
        case "form.created":
          return this.onForm(bridge, d.form, directory)
        case "form.replied":
-@@ -633,14 +806,118 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
+@@ -633,14 +808,118 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
        const page = await reg.any().session.list({ limit: 30 })
        return (page?.data ?? []).map(ref).filter(Boolean) as SessionRef[]
      },
@@ -482,7 +483,7 @@ index faac4a7..e91ca19 100644
      async listModels(directory) {
        const res = await reg.at(directory).model.list({ types: ["chat"] })
        return ((res?.data ?? []) as any[])
-@@ -670,12 +947,48 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
+@@ -670,12 +949,48 @@ function hostV2(reg: V2Registry, guard: boolean): Host {
      async abort(sessionID) {
        await reg.any().session.interrupt({ sessionID })
      },
@@ -534,7 +535,7 @@ index faac4a7..e91ca19 100644
        const text = (last?.content ?? [])
          .filter((p: any) => p?.type === "text" && p.text?.trim())
          .map((p: any) => p.text.trim())
-@@ -735,40 +1048,74 @@ class WhatsApp {
+@@ -735,40 +1050,75 @@ class WhatsApp {
      return this.call("GET", `/updates?${q}`, undefined, signal)
    }
  
@@ -594,16 +595,17 @@ index faac4a7..e91ca19 100644
    /** Serialized, paced send. Resolves to the wamid, or undefined if it was not sent. */
 -  send(to: string, text: string, quote?: string): Promise<string | undefined> {
 -    const job = this.chain.then(() => this.sendNow(to, text, quote))
-+  send(to: string, text: string, quote?: string, permissionRequestId?: string): Promise<string | undefined> {
-+    const job = this.chain.then(() => this.sendNow(to, text, quote, permissionRequestId))
++  send(to: string, text: string, quote?: string, permissionRequestId?: string, linkId?: string): Promise<string | undefined> {
++    const job = this.chain.then(() => this.sendNow(to, text, quote, permissionRequestId, linkId))
      this.chain = job.catch(() => undefined)
      return job
    }
  
 -  private async sendNow(to: string, text: string, quote?: string) {
-+  private async sendNow(to: string, text: string, quote?: string, permissionRequestId?: string) {
++  private async sendNow(to: string, text: string, quote?: string, permissionRequestId?: string, linkId?: string) {
      const body: any = { messaging_product: "whatsapp", to, type: "text", text: { body: clip(text, MAX_TEXT) } }
      if (quote) body.context = { message_id: quote }
++    if (linkId) body.linkId = linkId
 +    // Relays that render inline approve/deny buttons key them off this id.
 +    if (permissionRequestId) body.opengitcode_permission = { request_id: permissionRequestId }
      for (let attempt = 0; attempt < 4; attempt++) {
@@ -617,7 +619,7 @@ index faac4a7..e91ca19 100644
        } catch (e) {
          // Connection reset / timeout: unknown whether it was sent; don't risk a duplicate.
          this.log("warn", "send failed (network); not retrying", { error: String(e) })
-@@ -793,6 +1140,82 @@ class WhatsApp {
+@@ -793,6 +1143,88 @@ class WhatsApp {
  
  // ---------------------------------------------------------------- bridge
  
@@ -697,10 +699,16 @@ index faac4a7..e91ca19 100644
 +  }
 +}
 +
++type FeedEntry = { owner: Bridge; handlers: Map<string, Bridge>; seen: Set<string> }
++/** One poller per normalized baseUrl+token; shared links join as tag-routed handlers. */
++const FEEDS = new Map<string, FeedEntry>()
++const feedKey = (shared: SharedState, relay: { baseUrl: string; token: string }) =>
++  `${shared.dir}\u0000${relay.baseUrl.replace(/\/+$/, "")}\u0000${relay.token}`
++
  class Bridge {
    private abort = new AbortController()
    private state: State
-@@ -801,64 +1224,64 @@ class Bridge {
+@@ -801,64 +1233,90 @@ class Bridge {
    private wamidByRequest = new Map<string, string>()
    private questionsById = new Map<string, QuestionState>()
    private questionsByWamid = new Map<string, QuestionState>()
@@ -715,10 +723,15 @@ index faac4a7..e91ca19 100644
 -  private statePath: string
 +  private relay: string
 +  private sessionKey: string
++  private linkedSessionId?: string
 +  private cursor: Cursor
 +  private shared: SharedState
    private lockPath: string
 +  private ownsLock = true
++  private linkId?: string
++  private feedKey: string
++  private feed?: FeedEntry
++  private feedOwner = false
    stopped = false
  
    constructor(
@@ -728,7 +741,7 @@ index faac4a7..e91ca19 100644
 -    key: string,
 -    baseUrl: string,
 -    stateDir: string,
-+    relay: { baseUrl: string; token: string },
++    relay: { baseUrl: string; token: string; linkId?: string; sessionId?: string },
 +    shared: SharedState,
    ) {
 -    mkdirSync(stateDir, { recursive: true, mode: 0o700 })
@@ -739,11 +752,15 @@ index faac4a7..e91ca19 100644
 +    this.shared = shared
 +    this.state = shared.state
 +    this.relay = relay.baseUrl.replace(/\/+$/, "")
-+    // One conversation per workspace, whichever transport prompted it.
-+    this.sessionKey = host.multiProject ? directory : "workspace"
++    this.linkId = relay.linkId
++    this.feedKey = feedKey(shared, relay)
++    // One conversation per link when the link has a bound session; otherwise
++    // the workspace's shared session (legacy single-relay behaviour).
++    this.sessionKey = relay.linkId ?? (host.multiProject ? directory : "workspace")
++    this.linkedSessionId = relay.sessionId
 +    const sessions = shared.state.sessions
 +    // Adopt a selection written before multi-relay, when it was keyed by token.
-+    if (!sessions[this.sessionKey] && sessions[relay.token]) sessions[this.sessionKey] = sessions[relay.token]
++    if (!relay.linkId && !sessions[this.sessionKey] && sessions[relay.token]) sessions[this.sessionKey] = sessions[relay.token]
 +    this.cursor = shared.cursor(this.relay)
 +    this.lockPath = join(shared.dir, "poll.lock")
 +    this.wa = new WhatsApp(relay.token, relay.baseUrl, opts.sendIntervalMs, (l, m, x) => this.log(l, m, x))
@@ -780,6 +797,23 @@ index faac4a7..e91ca19 100644
        return false
      }
 -    process.once("exit", () => this.releaseLock())
++    const key = this.linkId ?? ""
++    const existing = FEEDS.get(this.feedKey)
++    if (existing && !existing.owner.stopped) {
++      // Join the feed's poller as a tagged handler.
++      existing.handlers.set(key, this)
++      this.feed = existing
++      this.feedOwner = false
++      return true
++    }
++    const entry: FeedEntry = {
++      owner: this,
++      handlers: new Map([[key, this]]),
++      seen: new Set(),
++    }
++    FEEDS.set(this.feedKey, entry)
++    this.feed = entry
++    this.feedOwner = true
      void this.run()
      return true
    }
@@ -791,12 +825,24 @@ index faac4a7..e91ca19 100644
      } catch {}
    }
  
-@@ -869,19 +1292,23 @@ class Bridge {
+@@ -869,19 +1327,35 @@ class Bridge {
      this.questionsByWamid.clear()
      for (const t of this.typing.values()) clearInterval(t)
      this.typing.clear()
 -    this.releaseLock()
 +    if (this.ownsLock) this.releaseLock()
++    const entry = this.feed
++    if (entry) {
++      const key = this.linkId ?? ""
++      if (this.feedOwner) {
++        entry.handlers.clear()
++        if (FEEDS.get(this.feedKey) === entry) FEEDS.delete(this.feedKey)
++      } else {
++        entry.handlers.delete(key)
++        if (!entry.handlers.size && FEEDS.get(this.feedKey) === entry) FEEDS.delete(this.feedKey)
++      }
++      this.feed = undefined
++    }
    }
  
    // ------------------------------------------------------------ polling
@@ -818,7 +864,7 @@ index faac4a7..e91ca19 100644
        } catch (e) {
          if (this.stopped) break
          backoff = Math.min(Math.max(backoff * 2, 2000), 60000)
-@@ -895,8 +1322,14 @@ class Bridge {
+@@ -895,8 +1369,14 @@ class Bridge {
        } else if (res.status === 204) {
          backoff = 0 // nothing new; re-poll with the same offset
        } else if (res.status === 409) {
@@ -835,7 +881,46 @@ index faac4a7..e91ca19 100644
        } else if (res.status === 401 || (res.status === 400 && res.json?.error?.code === 100)) {
          this.log("error", "WhatsApp API key rejected; regenerate it in Chat info > API key")
          break
-@@ -927,7 +1360,7 @@ class Bridge {
+@@ -912,14 +1392,33 @@ class Bridge {
+   }
+ 
+   private async handleUpdates(json: any) {
++    const feed = this.feed
++    const handlers = feed?.handlers ?? new Map([[this.linkId ?? "", this]])
++    const seen = feed?.seen ?? this.seen
+     for (const entry of json?.entry ?? []) {
+       for (const change of entry?.changes ?? []) {
+-        for (const m of change?.value?.messages ?? []) {
+-          if (!m?.id || this.seen.has(m.id)) continue
+-          this.seen.add(m.id)
+-          if (this.seen.size > 500) this.seen.delete(this.seen.values().next().value!)
++        for (const raw of change?.value?.messages ?? []) {
++          const m = raw as WaMessage
++          if (!m?.id || seen.has(m.id)) continue
++          seen.add(m.id)
++          if (seen.size > 500) seen.delete(seen.values().next().value!)
++          const tag = m.linkId ?? (m as WaMessage & { link_id?: string }).link_id
++          let target: Bridge | undefined
++          if (typeof tag === "string" && tag) {
++            target = handlers.get(tag)
++            if (!target) {
++              this.log("warn", "unmatched link on feed; message dropped", { linkId: tag, id: m.id })
++              continue
++            }
++          } else if (handlers.size === 1) {
++            // Single-link relays keep their untagged feed shape.
++            target = handlers.values().next().value
++          } else {
++            this.log("warn", "untagged message on multi-link feed; dropped", { id: m.id, links: handlers.size })
++            continue
++          }
+           try {
+-            await this.handleMessage(m as WaMessage)
++            await target.handleMessage(m)
+           } catch (e) {
+             this.log("error", "failed to handle message", { error: String(e) })
+           }
+@@ -927,7 +1426,7 @@ class Bridge {
        }
      }
      if (typeof json?.next_offset === "number") {
@@ -844,7 +929,7 @@ index faac4a7..e91ca19 100644
        this.save()
      }
    }
-@@ -936,21 +1369,21 @@ class Bridge {
+@@ -936,21 +1435,21 @@ class Bridge {
    private async verifySender(m: WaMessage, typing: boolean) {
      const status = await this.wa.markRead(m.id, typing)
      if (status === 200) {
@@ -870,7 +955,7 @@ index faac4a7..e91ca19 100644
        const req = this.pendingByWamid.get(m.reaction.message_id)
        const reply = reactionToReply(m.reaction.emoji)
        if (req && reply) await this.answer(req, reply)
-@@ -967,35 +1400,74 @@ class Bridge {
+@@ -967,35 +1466,75 @@ class Bridge {
      const question = text && !isCommand && !approval && !quotedPermission ? (quotedQuestion ?? this.latestQuestion()) : undefined
      const isPrompt = !!text && !approval && !question && !isCommand
  
@@ -932,7 +1017,7 @@ index faac4a7..e91ca19 100644
 -    if (!this.state.creator) return Promise.resolve(undefined)
 -    return this.wa.send(this.state.creator, text, quote)
 +    if (!this.cursor.creator) return Promise.resolve(undefined)
-+    return this.wa.send(this.cursor.creator, text, quote)
++    return this.wa.send(this.cursor.creator, text, quote, undefined, this.linkId)
    }
  
    // ------------------------------------------------------------ sessions
@@ -945,6 +1030,7 @@ index faac4a7..e91ca19 100644
    private current(): string | undefined {
 -    return this.state.sessions[this.key] ?? (this.host.multiProject ? this.state.sessions[this.directory] : undefined)
 +    return this.state.sessions[this.sessionKey] ??
++      this.linkedSessionId ??
 +      (this.host.multiProject ? this.state.sessions[this.directory] : undefined)
    }
  
@@ -959,7 +1045,7 @@ index faac4a7..e91ca19 100644
      this.save()
    }
  
-@@ -1027,8 +1499,10 @@ class Bridge {
+@@ -1027,8 +1566,10 @@ class Bridge {
  
    /** Stops following a session we switched away from: no reply, no typing, its prompts stay in the TUI. */
    private async leave(sessionID: string) {
@@ -970,7 +1056,7 @@ index faac4a7..e91ca19 100644
      if (this.opts.forward === "all") return
      for (const [wamid, req] of [...this.pendingByWamid]) {
        if ((await this.root(req.sessionID)) !== sessionID) continue
-@@ -1049,7 +1523,11 @@ class Bridge {
+@@ -1049,7 +1590,11 @@ class Bridge {
      return created.id
    }
  
@@ -983,7 +1069,7 @@ index faac4a7..e91ca19 100644
      let sessionID: string
      try {
        sessionID = await this.ensureSession()
-@@ -1057,28 +1535,175 @@ class Bridge {
+@@ -1057,28 +1602,175 @@ class Bridge {
        await this.say(`⚠️ ${String(e)}`, m.id)
        return
      }
@@ -1167,7 +1253,7 @@ index faac4a7..e91ca19 100644
    private stopTyping(sessionID: string) {
      const t = this.typing.get(sessionID)
      if (t) clearInterval(t)
-@@ -1099,23 +1724,106 @@ class Bridge {
+@@ -1099,23 +1791,106 @@ class Bridge {
      return id
    }
  
@@ -1285,7 +1371,7 @@ index faac4a7..e91ca19 100644
      let parts = chunk(toWhatsApp(text))
      if (parts.length > MAX_CHUNKS) {
        parts = parts.slice(0, MAX_CHUNKS)
-@@ -1123,17 +1831,17 @@ class Bridge {
+@@ -1123,17 +1898,17 @@ class Bridge {
      }
      for (let i = 0; i < parts.length; i++) {
        const suffix = parts.length > 1 ? `\n(${i + 1}/${parts.length})` : ""
@@ -1302,11 +1388,11 @@ index faac4a7..e91ca19 100644
      if (this.opts.forward === "whatsapp" && !(await this.isCurrent(p.sessionID))) return
      this.wamidByRequest.set(p.id, "") // reserve: avoid a duplicate send while this one is in flight
 -    const wamid = await this.say(describePermission(p))
-+    const wamid = await this.wa.send(this.cursor.creator, describePermission(p), undefined, p.id)
++    const wamid = await this.wa.send(this.cursor.creator, describePermission(p), undefined, p.id, this.linkId)
      if (!wamid) {
        this.wamidByRequest.delete(p.id)
        return
-@@ -1181,7 +1889,7 @@ class Bridge {
+@@ -1181,7 +1956,7 @@ class Bridge {
     * Resolves to true when the question was sent to WhatsApp.
     */
    async askQuestion(req: QuestionRequest): Promise<boolean> {
@@ -1315,7 +1401,7 @@ index faac4a7..e91ca19 100644
      if (this.questionsById.has(req.id)) return true
      if (this.opts.forward === "whatsapp" && !(await this.isCurrent(req.sessionID))) return false
      const state: QuestionState = { req, index: 0, answers: [] }
-@@ -1257,10 +1965,16 @@ class Bridge {
+@@ -1257,10 +2032,16 @@ class Bridge {
      const lines = shown.map((x, i) => {
        const mark = current && modelKey(current.model) === modelKey(x) ? "▶️ " : ""
        const star = def && modelKey(def) === modelKey(x) ? " ⭐" : ""
@@ -1334,7 +1420,7 @@ index faac4a7..e91ca19 100644
    }
  
    private async model(arg: string, m: WaMessage) {
-@@ -1325,9 +2039,25 @@ class Bridge {
+@@ -1325,9 +2106,25 @@ class Bridge {
    // ------------------------------------------------------------ commands
  
    private async command(text: string, m: WaMessage) {
@@ -1363,7 +1449,7 @@ index faac4a7..e91ca19 100644
        case "/new": {
          const created = await this.host.createSession(arg || "WhatsApp", this.cwd())
          if (!created) return void (await this.say("⚠️ Could not create a session.", m.id))
-@@ -1378,6 +2108,22 @@ class Bridge {
+@@ -1378,6 +2175,22 @@ class Bridge {
          return this.models(arg, m)
        case "/model":
          return this.model(arg, m)
@@ -1386,7 +1472,7 @@ index faac4a7..e91ca19 100644
        case "/stop": {
          const id = this.current()
          if (!id) return void (await this.say("No active session.", m.id))
-@@ -1399,68 +2145,200 @@ class Bridge {
+@@ -1399,68 +2212,199 @@ class Bridge {
            m.id,
          ))
        }
@@ -1512,7 +1598,7 @@ index faac4a7..e91ca19 100644
 -function startBridge(host: Host, directory: string, raw: unknown) {
 -  const opts = (raw ?? {}) as Options
 +/** One relay config: a base URL and the bearer that relay issued for this workspace. */
-+type RelayConfig = { baseUrl: string; token: string }
++type RelayConfig = { baseUrl: string; token: string; linkId?: string; sessionId?: string }
 +
 +/** Relay list as JSON, or as a path to a JSON file (the boot script writes one). */
 +function parseRelaysEnv(raw: string | undefined): Array<{ baseUrl?: string; token?: string }> | undefined {
@@ -1535,6 +1621,8 @@ index faac4a7..e91ca19 100644
 +      .map((relay) => ({
 +        baseUrl: resolveBaseUrl(relay.baseUrl ?? opts.baseUrl ?? process.env.WHATSAPP_AGENT_BASE_URL),
 +        token: relay.token ?? fallback,
++        linkId: relay.linkId,
++        sessionId: relay.sessionId,
 +      }))
 +      .filter((relay): relay is RelayConfig => Boolean(relay.token))
 +  }
@@ -1557,11 +1645,8 @@ index faac4a7..e91ca19 100644
 +/** Starts one poller per relay, or returns undefined when inert or another instance owns the process. */
 +function startBridges(host: Host, directory: string, raw: unknown): Bridge[] | undefined {
 +  const opts = (raw ?? {}) as Options
-+  // Only the dashboard server (started by start-opencode.sh with
-+  // WHATSAPP_AGENT_BASE_URL in env) may own the bridge. The internal service
-+  // server loads this plugin too; without this gate two instances race one
-+  // feed and waits created by the non-owning instance never confirm
-+  // delivery, wedging replies (observed live 2026-12-13).
++  // The internal --service process must never poll.
++  if (process.argv.includes("--service")) return undefined
 +  if (!opts.baseUrl && !opts.relays && !process.env.WHATSAPP_AGENT_BASE_URL && !process.env.WHATSAPP_AGENT_RELAYS)
 +    return undefined
 +  const relays = readRelays(opts)
@@ -1631,7 +1716,7 @@ index faac4a7..e91ca19 100644
    // The V1 SDK has no question methods; its underlying request client already carries the
    // server URL, directory and auth, so post to the question routes directly.
    const raw = (input.client as any)._client
-@@ -1476,36 +2354,47 @@ const server: PluginV1 = async (input, options) => {
+@@ -1476,36 +2420,47 @@ const server: PluginV1 = async (input, options) => {
    return {
      event: async ({ event }) => {
        const e = event as unknown as { type: string; properties: any }
@@ -1698,7 +1783,7 @@ index faac4a7..e91ca19 100644
  ]
  const V2_FORM_EVENTS = ["form.created", "form.replied", "form.cancelled"]
  
-@@ -1514,9 +2403,9 @@ async function setup(ctx: ContextV2) {
+@@ -1514,9 +2469,9 @@ async function setup(ctx: ContextV2) {
    const g = globalThis as any
    const reg: V2Registry = (g[REGISTRY_KEY] ??= new V2Registry())
    reg.add(ctx)
