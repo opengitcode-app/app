@@ -1,4 +1,4 @@
-// ../shared/src/schema.ts
+// relay/shared/src/schema.ts
 var QUEUE_COLUMNS = `seq, connection_id, link_id, account, wa_message_id, chat_jid,
   sender_id, thread_ts, text, message_ts, event_type, notified, context_id,
   media_mime, media_name, media_voice, media_meta`;
@@ -217,7 +217,7 @@ var POLL_TICK_MS = 2e3;
 var POLL_TIMEOUT_CAP_MS = 25e3;
 var LEASE_TTL_MS = 3e4;
 
-// ../shared/src/store.ts
+// relay/shared/src/store.ts
 function resultRows(result) {
   return result?.results ?? [];
 }
@@ -1338,7 +1338,7 @@ var RelayStore = class {
   }
 };
 
-// ../shared/src/album.ts
+// relay/shared/src/album.ts
 function albumMediaMetaJson(groupId, readyAtMs, items) {
   return JSON.stringify({ album: { group_id: groupId, ready_at_ms: readyAtMs, items } });
 }
@@ -1357,7 +1357,7 @@ function parseAlbumMediaMeta(raw) {
   return album;
 }
 
-// ../shared/src/provider-store.ts
+// relay/shared/src/provider-store.ts
 var CURRENT_POLL = `SELECT 1 FROM relay_poll p JOIN relay_link l USING (connection_id, link_id)
   WHERE p.connection_id = ?1 AND p.link_id = ?2 AND p.poll_gen = ?3 AND l.bearer_hash = ?4`;
 var CURRENT_SWEEP = `EXISTS (SELECT 1 FROM relay_lock
@@ -1386,14 +1386,6 @@ var ProviderStore = class extends RelayStore {
       hash,
       this.clock()
     ).run()) > 0;
-  }
-  async findFeed(hash, primary) {
-    return firstRow(await this.statement(
-      `SELECT * FROM relay_link WHERE connection_id = ? AND bearer_hash = ?
-       ORDER BY link_id = ? DESC, link_id LIMIT 1`,
-      hash,
-      primary
-    ).all());
   }
   async findFeedLinks(hash, primary) {
     return resultRows(await this.statement(
@@ -1792,15 +1784,6 @@ var ProviderStore = class extends RelayStore {
       seq
     ).run();
   }
-  async byMessageId(id, linkId) {
-    return firstRow(await this.statement(
-      `SELECT q.* FROM relay_queue q JOIN relay_link l USING (connection_id, link_id)
-       WHERE q.connection_id = ? AND q.link_id = ? AND q.wa_message_id = ? AND q.chat_jid = l.chat_jid
-       ORDER BY q.seq DESC LIMIT 1`,
-      linkId,
-      id
-    ).all());
-  }
   async byMessageIdIn(id, linkIds) {
     if (!linkIds.length) return null;
     return firstRow(await this.statement(
@@ -1851,33 +1834,6 @@ var ProviderStore = class extends RelayStore {
       now,
       now - BIND_CURSOR_GRACE_MS
     ).all());
-  }
-  async finishFeedPoll(linkId, generation, hash, bindCursor, seqs) {
-    const args = [linkId, generation, hash];
-    const current = this.statement(CURRENT_POLL, ...args);
-    if (!seqs.length) return Boolean(firstRow(await current.all()));
-    const [confirmed] = await this.db.batch([
-      current,
-      this.statement(
-        `UPDATE relay_queue SET notified = 1 WHERE connection_id = ?1 AND link_id = ?2 AND notified <> 1
-         AND EXISTS (${CURRENT_POLL}) AND seq IN (SELECT value FROM json_each(?5))
-         AND chat_jid = (SELECT chat_jid FROM relay_link WHERE connection_id = ?1 AND link_id = ?2)`,
-        ...args,
-        JSON.stringify(seqs)
-      ),
-      this.statement(
-        `UPDATE relay_bind SET bind_cursor = NULL WHERE connection_id = ?1 AND link_id = ?2
-         AND bind_cursor = ?5 AND EXISTS (${CURRENT_POLL})`,
-        ...args,
-        bindCursor
-      ),
-      this.statement(
-        `UPDATE relay_wake SET wake_attempts = 0 WHERE connection_id = ?1 AND link_id = ?2
-         AND wake_attempts > 0 AND EXISTS (${CURRENT_POLL})`,
-        ...args
-      )
-    ]);
-    return resultRows(confirmed).length > 0;
   }
   async finishFeedPollFeed(linkId, generation, hash, rows, bindCursors) {
     const current = this.statement(CURRENT_POLL, linkId, generation, hash);
@@ -2041,7 +1997,7 @@ var ProviderStore = class extends RelayStore {
   }
 };
 
-// ../shared/src/auth.ts
+// relay/shared/src/auth.ts
 function secretEquals(a, b) {
   if (!a || !b || a.length !== b.length) return false;
   let diff = 0;
@@ -2065,7 +2021,7 @@ function randomHex(bytes) {
   return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// src/inbound-queue.ts
+// relay/telegram/src/inbound-queue.ts
 function parseChatCommand(text) {
   switch (text.trim().toLowerCase()) {
     case "/wake":
@@ -2086,6 +2042,13 @@ function parseChatCommand(text) {
     default:
       return null;
   }
+}
+function isStartCommand(text) {
+  return /^\/start(?:@[A-Za-z0-9_]+)?$/i.test(text.trim());
+}
+function isPrivateChatId(chat) {
+  const id = Number(chat);
+  return Number.isFinite(id) && id > 0;
 }
 var MAX_MEDIA_BYTES = 20 * 1024 * 1024;
 function tgMedia(msg) {
@@ -2142,7 +2105,7 @@ function telegramQueueRow(linkId, account, chat, row) {
   };
 }
 
-// src/album.ts
+// relay/telegram/src/album.ts
 var ALBUM_QUIET_MS = 2e3;
 function extractAlbumItem(msg) {
   const messageId = String(msg.message_id);
@@ -2182,7 +2145,7 @@ function readTelegramAlbumParts(raw, now = Date.now()) {
   };
 }
 
-// src/render.ts
+// relay/telegram/src/render.ts
 var escapeHtml = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 function waToTelegramHtml(md) {
   return md.split(/(```[\s\S]*?```)/g).map((part) => {
@@ -2208,7 +2171,7 @@ function stripWaMarkup(md) {
   return md.replace(/```[\w+-]*\n?([\s\S]*?)```/g, "$1").replace(/`([^`\n]*)`/g, "$1").replace(/\*([^*\n]+)\*/g, "$1").replace(/(^|[\s(])_([^_\n]+)_(?=$|[\s).,!?:;])/g, "$1$2").replace(/~([^~\n]+)~/g, "$1");
 }
 
-// src/telegram.ts
+// relay/telegram/src/telegram.ts
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -2303,7 +2266,7 @@ async function setWebhook(token, url, secret) {
   });
 }
 
-// src/index.ts
+// relay/telegram/src/index.ts
 var FEED_ROUTES = /* @__PURE__ */ new Set(["/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses"]);
 var PROGRESS_LEASE_MS = 45e3;
 var SWEEP_BUDGET_MS = 16e3;
@@ -2505,6 +2468,11 @@ var TelegramRelay = class {
     let link = (await this.links()).find((entry) => entry.chat_jid === chat) ?? null;
     let captured = false;
     if (!link) {
+      if (!isPrivateChatId(chat)) {
+        if (!await this.store.claimSeen(eventKey)) return duplicate();
+        console.log(JSON.stringify({ event: "ingest.dropped_group_first", chat, update_id: update.update_id }));
+        return json({ ok: true, dropped: "not_allowlisted" });
+      }
       const claimed = await this.store.captureChat(
         chat,
         Date.now(),
@@ -2517,6 +2485,18 @@ var TelegramRelay = class {
       if (!await this.store.claimSeen(eventKey)) return duplicate();
       console.log(JSON.stringify({ event: "ingest.dropped", chat, update_id: update.update_id }));
       return json({ ok: true, dropped: "not_allowlisted" });
+    }
+    if (isStartCommand(text)) {
+      if (!await this.store.claimSeen(eventKey)) return duplicate();
+      if (captured) {
+        console.log(JSON.stringify({ event: "bind.start_consumed", chat, link_id: link.link_id }));
+        await sendMessage(
+          this.env.BOT_TOKEN,
+          chat,
+          withAgentMark("Telegram connected. Open the dashboard to finish linking, or send a prompt to begin. /wake /sleep /autowake control power.")
+        );
+      }
+      return json({ ok: true, handled: "start_consumed" });
     }
     const groupId = typeof msg?.media_group_id === "string" && msg.media_group_id ? msg.media_group_id : null;
     if (groupId && typeof msg?.message_id === "number") {

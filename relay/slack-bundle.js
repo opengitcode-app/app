@@ -1,4 +1,4 @@
-// ../shared/src/schema.ts
+// relay/shared/src/schema.ts
 var QUEUE_COLUMNS = `seq, connection_id, link_id, account, wa_message_id, chat_jid,
   sender_id, thread_ts, text, message_ts, event_type, notified, context_id,
   media_mime, media_name, media_voice, media_meta`;
@@ -219,7 +219,7 @@ var POLL_TICK_MS = 2e3;
 var POLL_TIMEOUT_CAP_MS = 25e3;
 var LEASE_TTL_MS = 3e4;
 
-// ../shared/src/store.ts
+// relay/shared/src/store.ts
 function resultRows(result) {
   return result?.results ?? [];
 }
@@ -1340,7 +1340,7 @@ var RelayStore = class {
   }
 };
 
-// ../shared/src/album.ts
+// relay/shared/src/album.ts
 function parseAlbumMediaMeta(raw) {
   if (!raw) return null;
   let parsed;
@@ -1356,7 +1356,7 @@ function parseAlbumMediaMeta(raw) {
   return album;
 }
 
-// ../shared/src/provider-store.ts
+// relay/shared/src/provider-store.ts
 var CURRENT_POLL = `SELECT 1 FROM relay_poll p JOIN relay_link l USING (connection_id, link_id)
   WHERE p.connection_id = ?1 AND p.link_id = ?2 AND p.poll_gen = ?3 AND l.bearer_hash = ?4`;
 var CURRENT_SWEEP = `EXISTS (SELECT 1 FROM relay_lock
@@ -1385,14 +1385,6 @@ var ProviderStore = class extends RelayStore {
       hash,
       this.clock()
     ).run()) > 0;
-  }
-  async findFeed(hash, primary) {
-    return firstRow(await this.statement(
-      `SELECT * FROM relay_link WHERE connection_id = ? AND bearer_hash = ?
-       ORDER BY link_id = ? DESC, link_id LIMIT 1`,
-      hash,
-      primary
-    ).all());
   }
   async findFeedLinks(hash, primary) {
     return resultRows(await this.statement(
@@ -1791,15 +1783,6 @@ var ProviderStore = class extends RelayStore {
       seq
     ).run();
   }
-  async byMessageId(id, linkId) {
-    return firstRow(await this.statement(
-      `SELECT q.* FROM relay_queue q JOIN relay_link l USING (connection_id, link_id)
-       WHERE q.connection_id = ? AND q.link_id = ? AND q.wa_message_id = ? AND q.chat_jid = l.chat_jid
-       ORDER BY q.seq DESC LIMIT 1`,
-      linkId,
-      id
-    ).all());
-  }
   async byMessageIdIn(id, linkIds) {
     if (!linkIds.length) return null;
     return firstRow(await this.statement(
@@ -1850,33 +1833,6 @@ var ProviderStore = class extends RelayStore {
       now,
       now - BIND_CURSOR_GRACE_MS
     ).all());
-  }
-  async finishFeedPoll(linkId, generation, hash, bindCursor, seqs) {
-    const args = [linkId, generation, hash];
-    const current = this.statement(CURRENT_POLL, ...args);
-    if (!seqs.length) return Boolean(firstRow(await current.all()));
-    const [confirmed] = await this.db.batch([
-      current,
-      this.statement(
-        `UPDATE relay_queue SET notified = 1 WHERE connection_id = ?1 AND link_id = ?2 AND notified <> 1
-         AND EXISTS (${CURRENT_POLL}) AND seq IN (SELECT value FROM json_each(?5))
-         AND chat_jid = (SELECT chat_jid FROM relay_link WHERE connection_id = ?1 AND link_id = ?2)`,
-        ...args,
-        JSON.stringify(seqs)
-      ),
-      this.statement(
-        `UPDATE relay_bind SET bind_cursor = NULL WHERE connection_id = ?1 AND link_id = ?2
-         AND bind_cursor = ?5 AND EXISTS (${CURRENT_POLL})`,
-        ...args,
-        bindCursor
-      ),
-      this.statement(
-        `UPDATE relay_wake SET wake_attempts = 0 WHERE connection_id = ?1 AND link_id = ?2
-         AND wake_attempts > 0 AND EXISTS (${CURRENT_POLL})`,
-        ...args
-      )
-    ]);
-    return resultRows(confirmed).length > 0;
   }
   async finishFeedPollFeed(linkId, generation, hash, rows, bindCursors) {
     const current = this.statement(CURRENT_POLL, linkId, generation, hash);
@@ -1975,50 +1931,72 @@ var ProviderStore = class extends RelayStore {
     return { kind: "aborted" };
   }
   async readAlbumFeed(hash, primary, limit, timeout, offset, signal) {
-    const poll = await this.beginFeedPoll(hash, primary);
+    if (signal.aborted) return { kind: "aborted" };
+    const poll = await this.beginFeedPoll(hash, primary, this.clock());
     if (!poll) return { kind: "unauthorized" };
-    let cursor = poll.bind_cursor ?? (offset === null || offset > poll.head ? poll.head : Math.max(0, offset));
+    const links = await this.findFeedLinks(hash, primary);
+    if (!links.length) return { kind: "replaced" };
+    const now = this.clock();
+    const binds = await this.feedBindCursors(hash, now);
     const cap = Number.isFinite(limit) && limit >= 1 ? Math.min(100, Math.floor(limit)) : 50;
     const deadline = this.clock() + Math.min(Math.max(timeout || 0, 0) * 1e3, POLL_HOLD_MS);
+    const fallback = offset === null ? 0 : offset > poll.head ? poll.head : Math.max(0, offset);
+    const cursors = /* @__PURE__ */ new Map();
+    for (const link of links) cursors.set(link.link_id, binds.get(link.link_id) ?? fallback);
     let barrier = null;
-    const buildTick = (cursorParam, barrierParam) => this.statement(
-      `SELECT q.* FROM relay_poll p JOIN relay_link l USING (connection_id, link_id)
-       LEFT JOIN relay_queue q ON q.connection_id = l.connection_id AND q.link_id = l.link_id
-         AND q.chat_jid = l.chat_jid AND q.seq > ?5 ${barrierParam === null ? "" : "AND q.seq < ?7"}
+    for (const link of links) {
+      if (!link.chat_jid) continue;
+      const open = await this.firstOpenAlbumSeq(link.link_id, link.chat_jid, now);
+      if (open !== null) barrier = barrier === null ? open : Math.min(barrier, open);
+    }
+    if (barrier !== null) {
+      for (const [linkId, cursor] of cursors) {
+        if (cursor >= barrier) cursors.set(linkId, barrier - 1);
+      }
+    }
+    const starts = JSON.stringify(links.map((link) => ({
+      linkId: link.link_id,
+      after: cursors.get(link.link_id)
+    })));
+    const tick = () => this.statement(
+      `SELECT q.* FROM relay_poll p
+       JOIN relay_link l ON l.connection_id = p.connection_id AND l.link_id = p.link_id
+       JOIN json_each(?5) s
+       LEFT JOIN relay_link fl ON fl.connection_id = p.connection_id
+         AND fl.link_id = json_extract(s.value, '$.linkId') AND fl.bearer_hash = ?4
+       LEFT JOIN relay_queue q ON q.connection_id = fl.connection_id AND q.link_id = fl.link_id
+         AND q.chat_jid = fl.chat_jid AND q.seq > json_extract(s.value, '$.after')
+         ${barrier === null ? "" : "AND q.seq < ?7"}
        WHERE p.connection_id = ?1 AND p.link_id = ?2 AND p.poll_gen = ?3 AND l.bearer_hash = ?4
-       ORDER BY q.seq LIMIT ?6`,
+       ORDER BY q.seq IS NULL, q.seq LIMIT ?6`,
       poll.link_id,
       poll.poll_gen,
       hash,
-      cursorParam,
+      starts,
       cap,
-      ...barrierParam === null ? [] : [barrierParam]
+      ...barrier === null ? [] : [barrier]
     );
     while (!signal.aborted) {
-      const link = await this.findFeed(hash, primary);
-      barrier = null;
-      if (link?.chat_jid) {
-        barrier = await this.firstOpenAlbumSeq(link.link_id, link.chat_jid, this.clock());
-        if (barrier !== null && cursor >= barrier) cursor = barrier - 1;
-      }
-      const rows = resultRows(await buildTick(cursor, barrier).all());
+      const rows = resultRows(await tick().all());
       if (signal.aborted) break;
-      if (!rows.length && barrier === null) return { kind: "replaced" };
+      if (!rows.length) return { kind: "replaced" };
       const messages = rows.filter((row) => row.seq !== null);
       if (messages.length) {
-        const delivered = await this.finishFeedPoll(poll.link_id, poll.poll_gen, hash, poll.bind_cursor, messages.map(({ seq }) => seq));
+        const delivered = await this.finishFeedPollFeed(poll.link_id, poll.poll_gen, hash, messages, binds);
         if (!delivered) return { kind: "replaced" };
         return { kind: "ok", rows: messages, nextOffset: messages[messages.length - 1].seq };
       }
       const remaining = deadline - this.clock();
-      if (remaining <= 0) return { kind: "ok", rows: [], nextOffset: cursor };
+      if (remaining <= 0) {
+        return { kind: "ok", rows: [], nextOffset: barrier !== null ? Math.max(0, barrier - 1) : fallback };
+      }
       await wait(Math.min(remaining, POLL_TICK_MS), signal);
     }
     return { kind: "aborted" };
   }
 };
 
-// ../shared/src/auth.ts
+// relay/shared/src/auth.ts
 function secretEquals(a, b) {
   if (!a || !b || a.length !== b.length) return false;
   let diff = 0;
@@ -2042,7 +2020,7 @@ function randomHex(bytes) {
   return Array.from(buf, (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-// src/inbound-queue.ts
+// relay/slack/src/inbound-queue.ts
 function parseSlackCommand(text) {
   const trimmed = text.trim();
   if (!trimmed.startsWith("!") || /^!\s/.test(trimmed)) return null;
@@ -2057,7 +2035,7 @@ function parseSlackCommand(text) {
   return { action: "passthrough", text: `/${trimmed.slice(1)}` };
 }
 
-// src/slack.ts
+// relay/slack/src/slack.ts
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -2154,7 +2132,7 @@ async function deleteMessage(token, channel, ts) {
   return callSlack(token, "chat.delete", { channel, ts });
 }
 
-// src/media.ts
+// relay/slack/src/media.ts
 var MAX_BYTES = 20 * 1024 * 1024;
 function asFiles(value) {
   if (Array.isArray(value)) return value.filter((f) => Boolean(f) && typeof f === "object");
@@ -2198,7 +2176,7 @@ function readSlackMediaMeta(raw) {
   }
 }
 
-// src/render.ts
+// relay/slack/src/render.ts
 var escapeSlack = (s) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 function waToSlackMrkdwn(md) {
   return escapeSlack(md).replace(/\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)/g, "<$2|$1>").replace(/^#{1,6}\s+(.+)$/gm, "*$1*").replace(/^&gt;\s?/gm, "> ");
@@ -2210,7 +2188,7 @@ function withAgentMark(text) {
   return text.startsWith("`") ? "`\u2728 " + text.slice(1) : "\u2728 " + text;
 }
 
-// src/slack-session.ts
+// relay/slack/src/slack-session.ts
 var PROGRESS_LEASE_MS = 45e3;
 var SWEEP_BUDGET_MS = 16e3;
 var SECTION_LIMIT = 3e3;
@@ -2489,6 +2467,11 @@ var SlackRelay = class {
     const parsed = Number(this.env.PLACEHOLDER_TTL_MS);
     return parsed > 0 ? parsed : PLACEHOLDER_TTL_MS;
   }
+  async pendingBindLink() {
+    return (await this.links()).find(
+      (l) => l.bind_pending === 1 && l.chat_jid === null && (l.bind_expires_at ?? 0) > Date.now()
+    ) ?? null;
+  }
   /** POST /webhook — Slack event. Verify (front) → dedupe → allowlist → queue. */
   async ingest(body) {
     if (!body || typeof body !== "object" || body.type !== "event_callback") {
@@ -2542,6 +2525,10 @@ var SlackRelay = class {
       );
       if (!linked) {
         if (!await this.store.claimSeen(eventId)) return duplicate();
+        if (await this.pendingBindLink()) {
+          console.log(JSON.stringify({ event: "ingest.dropped_pending_channel", chat: channel, event_id: eventId }));
+          return json({ ok: true, dropped: "pending_dm_required" });
+        }
         console.log(JSON.stringify({ event: "ingest.dropped", chat: channel, event_id: eventId, reason: "channel_not_linked" }));
         return json({ ok: true, dropped: "channel_not_linked" });
       }
@@ -2571,10 +2558,13 @@ var SlackRelay = class {
     let link = (await this.links()).find((entry) => entry.chat_jid === channel) ?? null;
     let captured = false;
     if (!link) {
-      const pending = (await this.links()).find(
-        (l) => l.bind_pending === 1 && l.chat_jid === null && (l.bind_expires_at ?? 0) > Date.now()
-      );
+      const pending = await this.pendingBindLink();
       if (pending) {
+        if (!isDm) {
+          if (!await this.store.claimSeen(eventId)) return duplicate();
+          console.log(JSON.stringify({ event: "ingest.dropped_pending_channel", chat: channel, event_id: eventId }));
+          return json({ ok: true, dropped: "pending_dm_required" });
+        }
         const claimed = await this.store.captureChat(channel, Date.now(), userId, true);
         captured = Boolean(claimed);
         link = claimed ?? (await this.links()).find((entry) => entry.link_id === pending.link_id) ?? null;
@@ -3313,7 +3303,7 @@ var SlackRelay = class {
 };
 var slack_session_default = SlackRelay;
 
-// src/index.ts
+// relay/slack/src/index.ts
 var FEED_ROUTES = /* @__PURE__ */ new Set(["/agent/v1/updates", "/agent/v1/messages", "/agent/v1/statuses"]);
 function presentedBearer(url, req) {
   const header = req.headers.get("authorization");
