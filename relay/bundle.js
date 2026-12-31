@@ -124442,7 +124442,7 @@ var m = class e3 {
     this.clear();
     for (let [t2, n2] of e4) {
       let e5 = { ...n2 };
-      if (e5.start) {
+      if (e5.start !== void 0) {
         let t3 = Date.now() - e5.start;
         e5.start = this.#s.now() - t3;
       }
